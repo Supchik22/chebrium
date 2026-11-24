@@ -1,6 +1,7 @@
 //! The few colours every widget needs, and how the controls (switches, sliders, segmented pickers) are built.
 
-/// How the controls look.
+/// How the controls look: what they are made of. The shapes are the same in every kind (roundness and thickness are separate
+/// settings); only the texture changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ControlKind {
     /// domed keys with a pale ring, sunk grooves: like the keys of a pocket calculator
@@ -8,6 +9,75 @@ pub enum ControlKind {
     Keys,
     /// flat fills
     Flat,
+    /// clear glass: a pale gradient, a bright rim and a highlight on top, like the shell's Liquid Glass
+    Glass,
+    /// frosted plates: even, matte, a hairline rim and a wide soft shadow, nothing glossy
+    Frost,
+    /// clay: the same stuff as the surface, pressed up from it with a light edge and a dark one
+    Soft,
+    /// ink and paper: ring knobs, pale beds, outlined fields and cards; the accent for what is on or chosen (with a graphite accent it is
+    /// plain black and white)
+    Mono,
+    /// between Keys and Mono: white pearls, softly domed, on pale flat grooves; the accent where something is on or chosen
+    Pearl,
+}
+
+impl ControlKind {
+    pub const ALL: [ControlKind; 7] = [ControlKind::Keys, ControlKind::Flat, ControlKind::Glass, ControlKind::Frost, ControlKind::Soft, ControlKind::Mono, ControlKind::Pearl];
+
+    /// The name it has in the look file the shell writes (`controls = "glass"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ControlKind::Keys => "keys",
+            ControlKind::Flat => "flat",
+            ControlKind::Glass => "glass",
+            ControlKind::Frost => "frost",
+            ControlKind::Soft => "soft",
+            ControlKind::Mono => "mono",
+            ControlKind::Pearl => "pearl",
+        }
+    }
+
+    /// The kind a name stands for; an unknown one is `Keys`.
+    pub fn parse(s: &str) -> ControlKind {
+        ControlKind::ALL.into_iter().find(|k| k.name() == s).unwrap_or_default()
+    }
+}
+
+/// A signature on top of the `Mono` texture: the same ring knobs, pale beds and outlines, with one idea added. Other textures ignore it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Flavour {
+    #[default]
+    Plain,
+    /// what is on glows in the accent (a soft light round the filled track, the chosen segment, the primary button)
+    Halo,
+    /// every outline is a hairline lit from above: light on its upper edge, fading below
+    Edge,
+    /// the accent drifts in hue along what it fills (a track, a button), like an aurora
+    Aurora,
+    /// neutral controls are outlines only (a ring button, a ring switch, an outlined card); the accent stays solid
+    Line,
+    /// the greys take a hint of the accent: beds, rings, outlines and neutral buttons
+    Tint,
+}
+
+impl Flavour {
+    pub const ALL: [Flavour; 6] = [Flavour::Plain, Flavour::Halo, Flavour::Edge, Flavour::Aurora, Flavour::Line, Flavour::Tint];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Flavour::Plain => "plain",
+            Flavour::Halo => "halo",
+            Flavour::Edge => "edge",
+            Flavour::Aurora => "aurora",
+            Flavour::Line => "line",
+            Flavour::Tint => "tint",
+        }
+    }
+
+    pub fn parse(s: &str) -> Flavour {
+        Flavour::ALL.into_iter().find(|f| f.name() == s).unwrap_or_default()
+    }
 }
 
 /// What a colour is for. With a single accent they are all the accent; with several, each has a colour of its own and
@@ -64,11 +134,13 @@ pub struct Controls {
     /// 0 .. 1: how thick switches and sliders are: 0 slim (a low track, a knob squashed into a short pill), 1 the full
     /// round size
     pub thickness: f32,
+    /// the idea added to `Mono`
+    pub flavour: Flavour,
 }
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { kind: ControlKind::Keys, depth: 1.0, round: 1.0, accent_pick: false, multi: false, thickness: 0.0 }
+        Controls { kind: ControlKind::Keys, depth: 1.0, round: 1.0, accent_pick: false, multi: false, thickness: 0.0, flavour: Flavour::Plain }
     }
 }
 

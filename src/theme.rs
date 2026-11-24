@@ -17,6 +17,8 @@ pub enum Decor {
     Win11,
     Aero,
     Gnome,
+    /// KDE Plasma's Breeze: minimise, maximise, close at the right, round hovers, a red close
+    Kde,
     Minimal,
 }
 
@@ -26,9 +28,119 @@ impl Decor {
             "win11" => Decor::Win11,
             "aero" => Decor::Aero,
             "gnome" => Decor::Gnome,
+            "kde" => Decor::Kde,
             "minimal" => Decor::Minimal,
             _ => Decor::Mac,
         }
+    }
+}
+
+/// One of the window's three buttons.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinBtn {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChromeShape {
+    Circle,
+    Square,
+    Rounded,
+    Flat,
+    Bar,
+    /// a capsule, wider than tall
+    Pill,
+    /// a small dot that grows into the button under the pointer
+    Dot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChromeColors {
+    Traffic,
+    Accent,
+    Mono,
+    CloseRed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChromeGlyphs {
+    Hover,
+    Always,
+    Never,
+}
+
+/// The window buttons exactly as the shell's theme lays them out (the compositor draws the same ones on windows that have
+/// a frame of their own): a program that draws its own header takes the side, order, shape, colours and spacing from here
+/// instead of guessing from the decoration name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chrome {
+    /// the buttons are at the right edge of the window (else the left)
+    pub right: bool,
+    /// from the window's edge inwards
+    pub order: [WinBtn; 3],
+    pub shape: ChromeShape,
+    pub colors: ChromeColors,
+    pub glyphs: ChromeGlyphs,
+    /// the clickable rectangle of one button (a `Bar` one is as tall as the header whatever the height says)
+    pub hit: [f32; 2],
+    /// the drawn size of a round / square button inside it
+    pub dot: f32,
+    /// from the window's edge to the first button, and between two buttons
+    pub margin: f32,
+    pub gap: f32,
+}
+
+impl Chrome {
+    /// How far the buttons reach into the header from their edge: a toolbar stays clear of it.
+    pub fn room(&self) -> f32 {
+        self.margin + 3.0 * self.hit[0] + 2.0 * self.gap + 10.0
+    }
+
+    fn parse(t: &toml::Table) -> Option<Chrome> {
+        if !t.get("chrome").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let s = |k: &str| t.get(k).and_then(|v| v.as_str());
+        let num = |k: &str| t.get(k).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64))).map(|v| v as f32);
+        let names = t.get("chrome_order")?.as_array()?;
+        let mut order = [WinBtn::Close, WinBtn::Minimize, WinBtn::Maximize];
+        for (i, n) in names.iter().take(3).enumerate() {
+            order[i] = match n.as_str()? {
+                "minimize" => WinBtn::Minimize,
+                "maximize" => WinBtn::Maximize,
+                _ => WinBtn::Close,
+            };
+        }
+        Some(Chrome {
+            right: s("chrome_side") == Some("right"),
+            order,
+            shape: match s("chrome_shape")? {
+                "square" => ChromeShape::Square,
+                "rounded" => ChromeShape::Rounded,
+                "flat" => ChromeShape::Flat,
+                "bar" => ChromeShape::Bar,
+                "pill" => ChromeShape::Pill,
+                "dot" => ChromeShape::Dot,
+                _ => ChromeShape::Circle,
+            },
+            colors: match s("chrome_colors")? {
+                "accent" => ChromeColors::Accent,
+                "mono" => ChromeColors::Mono,
+                "close_red" => ChromeColors::CloseRed,
+                _ => ChromeColors::Traffic,
+            },
+            glyphs: match s("chrome_glyphs")? {
+                "always" => ChromeGlyphs::Always,
+                "never" => ChromeGlyphs::Never,
+                _ => ChromeGlyphs::Hover,
+            },
+            hit: t.get("chrome_hit").and_then(floats::<2>)?,
+            dot: num("chrome_dot")?,
+            margin: num("chrome_margin")?,
+            gap: num("chrome_gap")?,
+        })
     }
 }
 
@@ -58,11 +170,13 @@ pub struct Appearance {
     pub foreign: bool,
     /// how far rounded corners are smoothed into squircles, 0 (circular) .. 1 (see `canvas::set_corner_smoothing`)
     pub corners: f32,
+    /// the theme's window buttons (`None`: this program is on another desktop, or the shell is older: use `decor`)
+    pub chrome: Option<Chrome>,
 }
 
 impl Default for Appearance {
     fn default() -> Appearance {
-        Appearance { dark: true, accent: [0.23, 0.55, 1.0], radius: 22.0, titlebar: 40.0, decor: Decor::Mac, opacity: 0.84, glass_tint: [0.73, 0.84, 0.92, 0.11], glass_border: [0.0, 0.0, 0.0, 0.05], glass_look: [5.0, 26.0, 24.0, 0.04, 0.85, 1.0, 1.22], language: "auto".into(), controls: crate::style::Controls::default(), menubar: false, foreign: false, corners: 0.0 }
+        Appearance { dark: true, accent: [0.23, 0.55, 1.0], radius: 22.0, titlebar: 40.0, decor: Decor::Mac, opacity: 0.84, glass_tint: [0.73, 0.84, 0.92, 0.11], glass_border: [0.0, 0.0, 0.0, 0.05], glass_look: [5.0, 26.0, 24.0, 0.04, 0.85, 1.0, 1.22], language: "auto".into(), controls: crate::style::Controls::default(), menubar: false, foreign: false, corners: 0.0, chrome: None }
     }
 }
 
@@ -82,6 +196,19 @@ fn floats<const N: usize>(v: &toml::Value) -> Option<[f32; N]> {
 /// are the sockets `memrium-N`.
 pub fn on_memrium() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|x| x.eq_ignore_ascii_case("memrium"))) || std::env::var("WAYLAND_DISPLAY").is_ok_and(|w| w.starts_with("memrium"))
+}
+
+/// How the windows of another desktop (the colon-separated `XDG_CURRENT_DESKTOP`) look: the buttons of its header and the
+/// radius of its corners. `None` for a desktop this does not know (the shell's own look stays).
+pub fn native_look(desktop: &str) -> Option<(Decor, f32)> {
+    let has = |name: &str| desktop.split(':').any(|d| d.eq_ignore_ascii_case(name));
+    if has("kde") || has("plasma") {
+        Some((Decor::Kde, 8.0))
+    } else if has("gnome") {
+        Some((Decor::Gnome, 12.0))
+    } else {
+        None
+    }
 }
 
 impl Appearance {
@@ -110,6 +237,12 @@ impl Appearance {
         if !on_memrium() {
             a.opacity = 1.0;
             a.foreign = true;
+            a.chrome = None;
+            // a program that draws its own header there wears that desktop's buttons and corners, not the shell's
+            if let Some((decor, radius)) = native_look(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()) {
+                a.decor = decor;
+                a.radius = radius;
+            }
         }
         a
     }
@@ -145,17 +278,21 @@ impl Appearance {
             a.language = v.to_string();
         }
         if let Some(v) = t.get("controls").and_then(|v| v.as_str()) {
-            a.controls.kind = if v == "flat" { crate::style::ControlKind::Flat } else { crate::style::ControlKind::Keys };
+            a.controls.kind = crate::style::ControlKind::parse(v);
         }
         a.controls.depth = num("controls_depth").unwrap_or(a.controls.depth).clamp(0.0, 1.5);
         a.controls.round = num("controls_round").unwrap_or(a.controls.round).clamp(0.0, 1.0);
         a.controls.thickness = num("controls_thickness").unwrap_or(a.controls.thickness).clamp(0.0, 1.0);
+        if let Some(v) = t.get("controls_flavour").and_then(|v| v.as_str()) {
+            a.controls.flavour = crate::style::Flavour::parse(v);
+        }
         if let Some(v) = t.get("controls_accent").and_then(|v| v.as_bool()) {
             a.controls.accent_pick = v;
         }
         if let Some(v) = t.get("controls_multi").and_then(|v| v.as_bool()) {
             a.controls.multi = v;
         }
+        a.chrome = Chrome::parse(&t);
         if let Some(v) = t.get("menubar").and_then(|v| v.as_bool()) {
             a.menubar = v;
         }
@@ -192,6 +329,16 @@ impl Appearance {
 
 #[cfg(test)]
 mod tests {
+    use super::native_look;
+
+    #[test]
+    fn another_desktop_gets_its_own_window_buttons() {
+        assert_eq!(native_look("KDE"), Some((Decor::Kde, 8.0)));
+        assert_eq!(native_look("ubuntu:GNOME").map(|l| l.0), Some(Decor::Gnome));
+        assert_eq!(native_look("sway"), None);
+        assert_eq!(native_look(""), None);
+    }
+
     use super::*;
 
     #[test]

@@ -382,8 +382,8 @@ pub fn scroll_area(ui: &mut Ui<'_>, rect: [f32; 4], content: f32, offset: &mut f
     *offset = offset.clamp(0.0, max);
     let track = bar_track(rect);
     let (bar_hot, dragging) = bar_input(ui, key, track, content, rect[3], offset);
-    // a dragged thumb stays under the pointer; the wheel and jumps glide
-    let shown = if dragging {
+    // a dragged thumb stays under the pointer, and so does a finger; the wheel and jumps glide
+    let shown = if dragging || ui.touch {
         ui.snap(key, *offset);
         *offset
     } else {
@@ -516,5 +516,88 @@ mod tests {
         st.pointer_down([150.0, 53.0]);
         let s = step(&mut st, &mut v, 0.1);
         assert!(!s.dragging && v == 1.0);
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use crate::draw::{Align, Draw};
+    use crate::input::{Key, KeyMods};
+    use crate::style::Style;
+    use crate::ui::{State, Ui};
+
+    struct Blank;
+    impl Draw for Blank {
+        fn fill(&mut self, _: [f32; 4], _: f32, _: [f32; 3], _: f32) {}
+        fn grad(&mut self, _: [f32; 4], _: f32, _: [f32; 3], _: [f32; 3], _: f32) {}
+        fn glyph(&mut self, _: f32, _: f32, _: f32, _: &str, _: [f32; 3], _: f32) {}
+        fn text(&mut self, _: f32, _: f32, _: &str, _: f32, _: bool, _: [f32; 3], _: f32, _: Align) {}
+    }
+
+    const R: [f32; 4] = [10.0, 10.0, 80.0, 22.0];
+
+    /// One frame of a scrub (or of a number field when `field`); returns whether the value changed.
+    fn frame(st: &mut State, v: &mut f32, field: bool) -> bool {
+        let mut d = Blank;
+        let dt = st.begin_frame();
+        let mut ui = Ui::new(&mut d, st, Style::default(), dt);
+        let changed = if field { ui.number_field(R, "n", v, 0.0, 100.0, " px") } else { ui.scrub(R, v, 0.0, 100.0, "%") };
+        let seen = ui.edit_seen;
+        st.end_frame(seen);
+        changed
+    }
+
+    fn typed(st: &mut State, s: &str) {
+        for c in s.chars() {
+            st.key(Key::Char(c), KeyMods::default());
+        }
+    }
+
+    #[test]
+    fn a_number_field_works_out_what_is_typed() {
+        let mut st = State::default();
+        let mut v = 3.0;
+        frame(&mut st, &mut v, true);
+        st.pointer_move([20.0, 20.0]);
+        st.pointer_down([20.0, 20.0]);
+        frame(&mut st, &mut v, true);
+        st.pointer_up();
+        st.begin_edit("n", "");
+        typed(&mut st, "5+5");
+        frame(&mut st, &mut v, true);
+        assert_eq!(v, 3.0, "nothing changes while it is typed");
+        st.key(Key::Enter, KeyMods::default());
+        assert!(frame(&mut st, &mut v, true));
+        assert_eq!(v, 10.0);
+        // kept within the range, and nonsense leaves the value
+        st.begin_edit("n", "");
+        typed(&mut st, "50*3");
+        st.key(Key::Enter, KeyMods::default());
+        frame(&mut st, &mut v, true);
+        assert_eq!(v, 100.0);
+        st.begin_edit("n", "");
+        typed(&mut st, "5/");
+        st.key(Key::Enter, KeyMods::default());
+        assert!(!frame(&mut st, &mut v, true));
+        assert_eq!(v, 100.0);
+    }
+
+    #[test]
+    fn a_click_on_a_scrub_that_does_not_drag_lets_a_number_be_typed() {
+        let mut st = State::default();
+        let mut v = 40.0;
+        frame(&mut st, &mut v, false);
+        st.pointer_move([30.0, 20.0]);
+        frame(&mut st, &mut v, false);
+        st.pointer_down([30.0, 20.0]);
+        frame(&mut st, &mut v, false);
+        st.pointer_up();
+        frame(&mut st, &mut v, false);
+        assert!(st.editing(), "the release made it a field");
+        typed(&mut st, "5/8*100");
+        st.key(Key::Enter, KeyMods::default());
+        assert!(frame(&mut st, &mut v, false));
+        assert!((v - 62.5).abs() < 1e-4, "{v}");
+        assert!(!st.editing());
     }
 }

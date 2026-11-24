@@ -31,12 +31,18 @@ pub struct LineMetrics {
 #[derive(Clone)]
 pub struct Font {
     face: Arc<Face<'static>>,
+    /// The advances (font units, plus one; 0 = not looked up yet) of the first `ADVANCES` code points: Latin, Greek and
+    /// Cyrillic. Measuring text is done many times a frame, and every look-up walks the font's character map.
+    advances: Arc<[std::sync::atomic::AtomicU32]>,
 }
+
+/// How many code points have their advance remembered (up to the end of Cyrillic).
+const ADVANCES: usize = 0x530;
 
 impl Font {
     /// A font that is part of the program (`include_bytes!`).
     pub fn from_static(bytes: &'static [u8]) -> Option<Font> {
-        Face::parse(bytes, 0).ok().map(|f| Font { face: Arc::new(f) })
+        Face::parse(bytes, 0).ok().map(|f| Font { face: Arc::new(f), advances: (0..ADVANCES).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
     }
 
     /// A font read from a file. The bytes are kept for the rest of the run: a font is loaded once and used until exit.
@@ -56,7 +62,20 @@ impl Font {
     /// How far the pen moves after `c`. Only the advance table is read: the box in `metrics` needs the glyph's whole
     /// outline parsed, which made measuring text the main cost of building a frame.
     pub fn advance(&self, c: char, px: f32) -> f32 {
-        self.face.glyph_index(c).and_then(|id| self.face.glyph_hor_advance(id)).map_or(0.0, |a| a as f32 * self.scale(px))
+        use std::sync::atomic::Ordering::Relaxed;
+        let units = || self.face.glyph_index(c).and_then(|id| self.face.glyph_hor_advance(id)).unwrap_or(0) as u32;
+        let a = match self.advances.get(c as usize) {
+            Some(slot) => match slot.load(Relaxed) {
+                0 => {
+                    let a = units();
+                    slot.store(a + 1, Relaxed);
+                    a
+                }
+                kept => kept - 1,
+            },
+            None => units(),
+        };
+        a as f32 * self.scale(px)
     }
 
     pub fn metrics(&self, c: char, px: f32) -> Metrics {

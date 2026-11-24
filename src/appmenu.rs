@@ -29,6 +29,16 @@ pub struct Item {
     pub icon_png: Vec<u8>,
     /// a destructive entry (Move to Trash): a menu drawn in the window lights it in red (not sent over the bus)
     pub danger: bool,
+    /// a round spot of this colour in the place of the icon (a folder colour, a tag; not sent over the bus)
+    pub swatch: Option<[f32; 3]>,
+    /// a picture in the place of the icon (a program's own icon; not sent over the bus)
+    pub pic: Option<std::sync::Arc<crate::picture::Pic>>,
+    /// `checked` is shown in a box of its own, beside the icon
+    pub boxed: bool,
+    /// with `boxed`: only a part of what the entry stands for is checked
+    pub mixed: bool,
+    /// the entries of `sub` sit side by side in this row: squircles of their swatches, then those without one by name
+    pub inline: bool,
 }
 
 impl Item {
@@ -65,6 +75,30 @@ impl Item {
     pub fn icon(mut self, name: &str) -> Item {
         self.icon = name.into();
         self
+    }
+
+    /// A round spot of colour `c` where the icon goes.
+    pub fn swatch(mut self, c: [f32; 3]) -> Item {
+        self.swatch = Some(c);
+        self
+    }
+
+    /// A check box, checked by `on`; `mixed`: for some of the selection only.
+    pub fn boxed(mut self, on: bool, mixed: bool) -> Item {
+        self.boxed = true;
+        self.checked = on;
+        self.mixed = mixed;
+        self
+    }
+
+    /// One row of choices side by side (see `inline`).
+    pub fn row_of(choices: Vec<Item>) -> Item {
+        Item { enabled: true, inline: true, sub: choices, ..Default::default() }
+    }
+
+    /// Does a panel of its own open from the entry?
+    pub fn nests(&self) -> bool {
+        !self.inline && !self.sub.is_empty()
     }
 
     pub fn danger(mut self) -> Item {

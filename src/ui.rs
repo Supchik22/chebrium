@@ -19,6 +19,10 @@ use crate::input::{Key, KeyMods};
 use crate::style::Style;
 use std::time::Instant;
 
+// (a child of this module so that it can reach what the widgets keep private)
+#[path = "texture.rs"]
+mod texture;
+
 pub fn inside(p: [f32; 2], r: [f32; 4]) -> bool {
     p[0] >= r[0] && p[0] <= r[0] + r[2] && p[1] >= r[1] && p[1] <= r[1] + r[3]
 }
@@ -58,6 +62,8 @@ pub struct State {
     pub mods: KeyMods,
     /// wheel movement since the last frame, in logical pixels (positive scrolls down)
     pub scroll: f32,
+    /// `scroll` comes from a finger (a phone): scroll areas follow it exactly instead of gliding after it
+    pub touch: bool,
     last_click: Option<(Instant, [f32; 2])>,
     drag: Option<u64>,
     /// a text field being edited: (field key, text so far)
@@ -77,7 +83,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> State {
-        State { cursor: Cursor::Default, mouse: [-1000.0; 2], held: false, click: false, double: false, mods: KeyMods::default(), scroll: 0.0, last_click: None, drag: None, edit: None, edit_end: None, edit_cur: 0, edit_sel: None, clip_out: None, want_paste: false, anims: Anims::default(), last: None }
+        State { cursor: Cursor::Default, mouse: [-1000.0; 2], held: false, click: false, double: false, mods: KeyMods::default(), scroll: 0.0, touch: false, last_click: None, drag: None, edit: None, edit_end: None, edit_cur: 0, edit_sel: None, clip_out: None, want_paste: false, anims: Anims::default(), last: None }
     }
 }
 
@@ -262,6 +268,8 @@ pub struct Ui<'a> {
     pub double: bool,
     pub mods: KeyMods,
     pub scroll: f32,
+    /// the scroll comes from a finger (see `State::touch`)
+    pub touch: bool,
     drag: &'a mut Option<u64>,
     edit: &'a mut Option<(String, String)>,
     edit_end: &'a mut Option<bool>,
@@ -290,8 +298,8 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn new(d: &'a mut dyn Draw, state: &'a mut State, style: Style, dt: f32) -> Ui<'a> {
-        let State { mouse, held, click, double, mods, scroll, drag, edit, edit_end, edit_cur, edit_sel, anims, cursor, .. } = state;
-        Ui { d, mouse: *mouse, held: *held, click: *click, double: *double, mods: *mods, scroll: *scroll, drag, edit, edit_end, edit_cur, edit_sel, edit_seen: false, ink: style.ink, accent: style.accent, dark: style.dark, controls: style.controls, tint: None, next: 0, mask: false, bare: false, changed: false, anim: anims, cursor, dt }
+        let State { mouse, held, click, double, mods, scroll, touch, drag, edit, edit_end, edit_cur, edit_sel, anims, cursor, .. } = state;
+        Ui { d, mouse: *mouse, held: *held, click: *click, double: *double, mods: *mods, scroll: *scroll, touch: *touch, drag, edit, edit_end, edit_cur, edit_sel, edit_seen: false, ink: style.ink, accent: style.accent, dark: style.dark, controls: style.controls, tint: None, next: 0, mask: false, bare: false, changed: false, anim: anims, cursor, dt }
     }
 
     /// Start editing the text field `key` with `text` already in it (rename on F2, say).
@@ -451,16 +459,33 @@ impl<'a> Ui<'a> {
         self.d.picture(r, pic, src, alpha);
     }
 
+    /// The corner of a button of this size: a pill at full roundness, squarer as Roundness goes down (like the knobs).
+    fn button_radius(&self, r: [f32; 4]) -> f32 {
+        self.controls.radius(r[2].min(r[3]) / 2.0)
+    }
+
+    /// The box a group of rows sits in, in the texture of the controls.
+    pub fn card(&mut self, r: [f32; 4], radius: f32) {
+        texture::card(self, r, radius);
+    }
+
     pub fn button(&mut self, r: [f32; 4], label: &str, primary: bool) -> bool {
         let hov = self.hit(r);
         if hov {
             self.want_cursor(Cursor::Pointer);
         }
-        if primary {
-            self.fill(r, 8.0, self.accent, if hov { 0.95 } else { 0.85 });
+        let rad = self.button_radius(r);
+        if texture::is_textured(self.controls.kind) {
+            let key = self.id() * 64 + 11;
+            let k = self.ease(key, if hov { 1.0 } else { 0.0 }, 22.0);
+            texture::button(self, r, rad, primary, k);
+            let (colour, a) = if primary { (texture::on_solid(self), 1.0) } else { (self.ink, 0.95) };
+            self.text(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 + 4.5, label, 12.5, primary, colour, a, Align::Center);
+        } else if primary {
+            self.fill(r, rad, self.accent, if hov { 0.95 } else { 0.85 });
             self.text(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 + 4.5, label, 12.5, true, [1.0; 3], 1.0, Align::Center);
         } else {
-            self.fill(r, 8.0, self.ink, if hov { 0.14 } else { 0.08 });
+            self.fill(r, rad, self.ink, if hov { 0.14 } else { 0.08 });
             self.text(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 + 4.5, label, 12.5, false, self.ink, 0.95, Align::Center);
         }
         self.click && hov
@@ -472,11 +497,16 @@ impl<'a> Ui<'a> {
         if hov {
             self.want_cursor(Cursor::Pointer);
         }
-        let colour = if primary { [1.0; 3] } else { self.ink };
-        if primary {
-            self.fill(r, 8.0, self.accent, if hov { 0.95 } else { 0.85 });
+        let colour = if primary { texture::on_solid(self) } else { self.ink };
+        let rad = self.button_radius(r);
+        if texture::is_textured(self.controls.kind) {
+            let key = self.id() * 64 + 12;
+            let k = self.ease(key, if hov { 1.0 } else { 0.0 }, 22.0);
+            texture::button(self, r, rad, primary, k);
+        } else if primary {
+            self.fill(r, rad, self.accent, if hov { 0.95 } else { 0.85 });
         } else {
-            self.fill(r, 8.0, self.ink, if hov { 0.14 } else { 0.08 });
+            self.fill(r, rad, self.ink, if hov { 0.14 } else { 0.08 });
         }
         let (gw, gap) = (15.0, if label.is_empty() { 0.0 } else { 7.0 });
         // a label that is too long for the button is cut short
@@ -514,6 +544,38 @@ impl<'a> Ui<'a> {
         let changed = self.text_field(r, key, value);
         self.bare = false;
         changed
+    }
+
+    /// A field for a number that also takes arithmetic: `5+5`, `5/8`, `(2+3)*4`, `2^10`, `sqrt(2)`, `pi/4`, a comma or a
+    /// point as the decimal mark (see [`crate::calc`]). It shows the value with `unit` after it; while it is being typed,
+    /// an expression's result is shown greyed at the right end, and Enter (or a click elsewhere) puts the result, kept
+    /// within `min..=max`, into `v`. Something that is not a number or an expression leaves `v` as it was. True when `v`
+    /// changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn number_field(&mut self, r: [f32; 4], key: &str, v: &mut f32, min: f32, max: f32, unit: &str) -> bool {
+        let mut text = format!("{}{}", fmt_num(*v), unit);
+        let mut out = false;
+        if self.text_field(r, key, &mut text) {
+            if let Some(x) = crate::calc::eval_field(&text, unit) {
+                let x = (x as f32).clamp(min.min(max), max.max(min));
+                if x != *v {
+                    *v = x;
+                    out = true;
+                    self.changed = true;
+                }
+            }
+        }
+        // the result of what is being typed, before it is applied
+        if let Some(typed) = self.edit_text(key).map(str::to_string) {
+            if crate::calc::is_expression(&typed) {
+                if let Some(x) = crate::calc::eval_field(&typed, unit) {
+                    let shown = format!("= {}{}", fmt_result(x), unit);
+                    let ink = self.ink;
+                    self.text_raw(r[0] + r[2] - 9.0, r[1] + r[3] / 2.0 + 4.5, &shown, 12.5, false, ink, 0.45, Align::Right);
+                }
+            }
+        }
+        out
     }
 
     /// A single-line text field. Click to edit, Enter or a click elsewhere to apply, Esc to cancel.
@@ -581,7 +643,12 @@ impl<'a> Ui<'a> {
             if active {
                 self.fill([r[0] - 1.5, r[1] - 1.5, r[2] + 3.0, r[3] + 3.0], 8.0, self.accent, 0.55);
             }
-            self.fill(r, 7.0, self.ink, if active || hov { 0.12 } else { 0.07 });
+            let rad = self.controls.radius(r[2].min(r[3]) / 2.0).min(r[3] / 2.0);
+            if texture::is_textured(self.controls.kind) {
+                texture::field(self, r, rad, hov || active);
+            } else {
+                self.fill(r, rad, self.ink, if active || hov { 0.12 } else { 0.07 });
+            }
         }
         let hide = |s: &str, mask: bool| if mask { "•".repeat(s.chars().count()) } else { s.to_string() };
         let mask = self.mask;
@@ -625,13 +692,18 @@ impl<'a> Ui<'a> {
                 self.changed = true;
             }
         }
-        let n = 28;
-        let sw = r[2] / n as f32;
-        for i in 0..n {
-            let c = colour((i as f32 + 0.5) / n as f32);
-            // the ends are rounded, the middle segments overlap by a hair so no seams show
-            let rad = if i == 0 || i == n - 1 { r[3] / 2.0 } else { 0.0 };
-            self.fill([r[0] + i as f32 * sw, r[1], sw + 0.8, r[3]], rad, c, 1.0);
+        // round ends as wide as the track is high, and a step every few px between them (fine enough to read as a gradient;
+        // the steps overlap by a hair so no seams show)
+        let cap = (r[3] / 2.0).min(r[2] / 2.0);
+        self.fill([r[0], r[1], 2.0 * cap, r[3]], cap, colour(0.0), 1.0);
+        self.fill([r[0] + r[2] - 2.0 * cap, r[1], 2.0 * cap, r[3]], cap, colour(1.0), 1.0);
+        let body = r[2] - 2.0 * cap;
+        let n = (body / 5.0).ceil().clamp(1.0, 90.0);
+        let sw = body / n;
+        for i in 0..n as usize {
+            let x = r[0] + cap + i as f32 * sw;
+            let over = if i + 1 < n as usize { 0.8 } else { 0.0 };
+            self.fill([x, r[1], sw + over, r[3]], 0.0, colour((x + sw / 2.0 - r[0]) / r[2]), 1.0);
         }
         let kx = r[0] + r[2] * v.clamp(0.0, 1.0);
         let cy = r[1] + r[3] / 2.0;
@@ -675,6 +747,10 @@ impl<'a> Ui<'a> {
     /// the accent over it as far as `filled` (0..1) of its length. Flat controls have a plain fill instead.
     fn groove(&mut self, r: [f32; 4], radius: f32, filled: f32) {
         let radius = self.controls.radius(radius);
+        if texture::is_textured(self.controls.kind) {
+            texture::groove(self, r, radius, filled);
+            return;
+        }
         if self.flat() {
             self.fill(r, radius, self.ink, 0.22 * (1.0 - filled));
             if filled > 0.0 {
@@ -701,7 +777,9 @@ impl<'a> Ui<'a> {
         }
         let radius = self.controls.radius(radius);
         let a = self.accent_now();
-        if self.flat() {
+        if texture::is_textured(self.controls.kind) {
+            texture::groove_fill(self, [r[0], r[1], r[2].max(radius * 2.0), r[3]], radius);
+        } else if self.flat() {
             self.fill([r[0], r[1], r[2].max(radius * 2.0), r[3]], radius, a, 1.0);
         } else {
             // sunk like the groove: darker towards the upper edge, one gradient over its own shape
@@ -727,6 +805,10 @@ impl<'a> Ui<'a> {
         }
         let (face, ring, shadow) = if self.dark { ([0.72, 0.76, 0.82], [0.88, 0.91, 0.95], ([0.0, 0.0, 0.0], 0.42)) } else { ([0.93, 0.95, 0.97], [1.0, 1.0, 1.0], ([0.30, 0.38, 0.46], 0.30)) };
         let wsh = self.ease(0x4b0b + (c[1] as u64) * 4096 + (c[0] as u64 / 64), wash, 20.0);
+        if texture::is_textured(self.controls.kind) {
+            texture::knob(self, r, wsh);
+            return;
+        }
         let (round, depth) = (self.controls.round, self.controls.depth);
         crate::retro::key_body_shaped(self, r, face, ring, shadow, wsh, 0.0, round, depth);
     }
@@ -769,11 +851,153 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Horizontal slider; `r` is the track area.
+    /// Horizontal slider; `r` is the track area. The number after it is a handle too (see `scrub`): drag it sideways to change the
+    /// value, and its digits roll when it changes.
     pub fn slider(&mut self, r: [f32; 4], v: &mut f32, min: f32, max: f32, unit: &str) {
         self.slider_bare(r, v, min, max);
         let cy = r[1] + r[3] / 2.0;
-        self.text_raw(r[0] + r[2] + 18.0, cy + 4.5, &format!("{}{}", fmt_num(*v), unit), 12.0, false, self.ink, 0.7, Align::Left);
+        let text = format!("{}{}", fmt_num(*v), unit);
+        let w = (text.chars().count() as f32 * 7.4 + 16.0).clamp(40.0, 96.0);
+        // (its text starts 8 px inside, where the bare number used to start)
+        self.scrub([r[0] + r[2] + 10.0, cy - 11.0, w, 22.0], v, min, max, unit);
+    }
+
+    /// A number that is dragged sideways to change it: the pointer anywhere on `r` takes hold of it, the whole `min..max` is about 220 px
+    /// of travel, Shift makes it ten times finer. The digits roll like an odometer (up when the value rises, down when it falls). A soft
+    /// pill shows that it can be taken hold of. True when the value changed.
+    pub fn scrub(&mut self, r: [f32; 4], v: &mut f32, min: f32, max: f32, unit: &str) -> bool {
+        let id = self.id();
+        let key = ROLL_KEYS + id * 4096;
+        // a click that did not drag turned it into a field: a number or arithmetic is typed in (see `number_field`)
+        let field = format!("\u{1}scrub{id}");
+        if self.edit_text(&field).is_some() {
+            return self.number_field(r, &field, v, min, max, unit);
+        }
+        let hot = self.hit(r);
+        let grab = SCRUB_KEYS + id;
+        let dragging = self.grabbed(grab);
+        // released without moving: start typing
+        if self.recall(key + 3007).unwrap_or(0.0) > 0.5 && !dragging && !self.held {
+            self.snap(key + 3007, 0.0);
+            let still = self.recall(key + 3006).is_some_and(|x| (x - self.mouse[0]).abs() < 3.0);
+            if still && hot {
+                let shown = fmt_num(*v);
+                self.begin_edit(&field, &shown);
+                return self.number_field(r, &field, v, min, max, unit);
+            }
+        }
+        if hot || dragging {
+            self.want_cursor(Cursor::ResizeH);
+        }
+        let before = *v;
+        if self.grab(grab, r) {
+            if self.click {
+                // where it began: the exact value (not the rounded one, or a slow drag would never move) and the pointer
+                self.snap(key + 3000, *v);
+                self.snap(key + 3001, self.mouse[0]);
+                self.snap(key + 3006, self.mouse[0]);
+            }
+            self.snap(key + 3007, 1.0);
+            let last = self.recall(key + 3001).unwrap_or(self.mouse[0]);
+            self.snap(key + 3001, self.mouse[0]);
+            let range = (max - min).max(1e-6);
+            let fine = if self.mods.shift { 0.1 } else { 1.0 };
+            let raw = (self.recall(key + 3000).unwrap_or(*v) + (self.mouse[0] - last) / 220.0 * range * fine).clamp(min, max);
+            self.snap(key + 3000, raw);
+            let step = scrub_step(range);
+            let nv = ((raw / step).round() * step).clamp(min, max);
+            if (nv - *v).abs() > 1e-6 {
+                *v = nv;
+                self.changed = true;
+            }
+        }
+        // which way the digits roll: the way the value went since it was last shown (the slider's own rail may have moved it
+        // before this was called, so the value at the start of this call says nothing)
+        if let Some(shown) = self.recall(key + 3005) {
+            if *v > shown + 1e-6 {
+                self.snap(key + 3002, 1.0);
+            } else if *v < shown - 1e-6 {
+                self.snap(key + 3002, -1.0);
+            }
+        }
+        self.snap(key + 3005, *v);
+        let dir = self.recall(key + 3002).unwrap_or(1.0);
+        let wash = self.ease(key + 3003, if hot || dragging { 1.0 } else { 0.0 }, 18.0);
+        let held = self.ease(key + 3004, if dragging { 1.0 } else { 0.0 }, 18.0);
+        let pill = r[3] / 2.0;
+        if wash > 0.01 {
+            self.fill(r, pill, self.ink, 0.07 * wash);
+        }
+        if held > 0.01 {
+            self.fill(r, pill, self.accent_now(), 0.16 * held);
+        }
+        let text = format!("{}{}", fmt_num(*v), unit);
+        self.rolling(key, r[0] + 8.0, r[1] + r[3] / 2.0 + 4.5, &text, 12.0, false, self.ink, 0.7 + 0.25 * wash, dir);
+        *v != before
+    }
+
+    /// Text whose leading number rolls like an odometer when it changes. A digit that changes slides out while the new one comes in from
+    /// below (`dir` > 0: the value went up) or from above (`dir` < 0), a little behind the one before it. Every digit has the same
+    /// width, so the number does not shiver. What follows the number (a unit) is plain text. `key` names this number between frames:
+    /// it must be a multiple of 4096 above `ROLL_KEYS`. Left aligned; returns the width drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rolling(&mut self, key: u64, x: f32, y: f32, text: &str, size: f32, bold: bool, c: [f32; 3], a: f32, dir: f32) -> f32 {
+        let (num, rest) = split_number(text);
+        let chars: Vec<char> = num.chars().take(32).collect();
+        let before = self.recall(key + 4090).map_or(chars.len(), |n| n as usize).min(32);
+        self.snap(key + 4090, chars.len() as f32);
+        let n = chars.len().max(before);
+        let line = size * 1.25;
+        let dir = if dir < 0.0 { -1.0 } else { 1.0 };
+        // everything that moves stays inside the line of text
+        let total: f32 = chars.iter().map(|ch| roll_cell(*ch, size)).sum();
+        self.push_clip([x - 2.0, y - size * 0.95, total + 4.0 + size * 0.6, size * 1.35]);
+        let mut cx = x;
+        for i in 0..n {
+            let ch = chars.get(i).copied().unwrap_or(' ');
+            let w = if i < chars.len() { roll_cell(ch, size) } else { roll_cell('0', size) };
+            let k = key + i as u64 * 8;
+            let code = ch as u32 as f32;
+            match self.recall(k) {
+                None => {
+                    self.snap(k, code);
+                    self.snap(k + 1, code);
+                    self.snap(k + 2, 1.0);
+                    self.snap(k + 3, dir);
+                }
+                Some(cur) if cur != code => {
+                    self.snap(k + 1, cur);
+                    self.snap(k, code);
+                    self.snap(k + 2, 0.0);
+                    self.snap(k + 3, dir);
+                }
+                _ => {}
+            }
+            // (a digit that changes soon after another one starts again from where it is: it never jumps)
+            let p = self.ease(k + 2, 1.0, 13.0);
+            let (from, d) = (char::from_u32(self.recall(k + 1).unwrap_or(32.0) as u32).unwrap_or(' '), self.recall(k + 3).unwrap_or(1.0));
+            let mid = cx + w / 2.0;
+            if p >= 0.999 {
+                if ch != ' ' {
+                    self.text_raw(mid, y, &ch.to_string(), size, bold, c, a, Align::Center);
+                }
+            } else {
+                if from != ' ' {
+                    self.text_raw(mid, y - d * p * line, &from.to_string(), size, bold, c, a * (1.0 - p), Align::Center);
+                }
+                if ch != ' ' {
+                    self.text_raw(mid, y + d * (1.0 - p) * line, &ch.to_string(), size, bold, c, a * p, Align::Center);
+                }
+            }
+            if i < chars.len() {
+                cx += w;
+            }
+        }
+        self.pop_clip();
+        if !rest.is_empty() {
+            self.text_raw(cx + 1.0, y, rest, size, bold, c, a, Align::Left);
+        }
+        (cx - x) + if rest.is_empty() { 0.0 } else { 1.0 + self.measure_raw(rest, size, bold) }
     }
 
     /// The slider without the number after it (a seek line, a volume): the same groove and knob. Returns true while
@@ -860,6 +1084,8 @@ impl<'a> Ui<'a> {
         if flat {
             let rad = self.controls.radius(6.0);
             self.fill(pill, rad, if accent_pick { self.accent_now() } else { [1.0; 3] }, if accent_pick { 1.0 } else if self.dark { 0.20 } else { 0.95 });
+        } else if texture::is_textured(self.controls.kind) {
+            texture::pill(self, pill, accent_pick);
         } else {
             let (round, depth) = (self.controls.round, self.controls.depth);
             if self.dark && !accent_pick {
@@ -880,7 +1106,7 @@ impl<'a> Ui<'a> {
             let near = (1.0 - (pos - i as f32).abs()).clamp(0.0, 1.0);
             let hover = self.ease(base + 1 + i as u64, if hov && !selected { 1.0 } else { 0.0 }, 22.0);
             // on an accent-coloured pill the label is white
-            let on_pill = if accent_pick { [1.0; 3] } else { self.ink };
+            let on_pill = if matches!(self.controls.kind, crate::style::ControlKind::Mono | crate::style::ControlKind::Pearl) { texture::on_solid(self) } else if accent_pick { [1.0; 3] } else { self.ink };
             let text = [0, 1, 2].map(|c| self.ink[c] + (on_pill[c] - self.ink[c]) * near);
             self.text(sr[0] + sr[2] / 2.0, sr[1] + sr[3] / 2.0 + 4.5, o, 12.0, selected, text, 0.72 + 0.28 * near + 0.1 * hover, Align::Center);
             if self.click && hov && !selected {
@@ -903,6 +1129,44 @@ impl<'a> Ui<'a> {
     pub fn section(&mut self, x: f32, y: f32, label: &str) {
         self.text(x, y, label, 11.5, true, self.ink, 0.55, Align::Left);
     }
+}
+
+/// Where the cells of rolling numbers and the drags of scrubbed numbers keep their values (high keys: the small numbers are the widgets').
+pub const ROLL_KEYS: u64 = 0x5C00_0000;
+const SCRUB_KEYS: u64 = 0x5D00_0000;
+
+/// How far a scrubbed value moves at a time: whole numbers for a big range, tenths, hundredths for a small one.
+fn scrub_step(range: f32) -> f32 {
+    if range >= 30.0 {
+        1.0
+    } else if range >= 4.0 {
+        0.1
+    } else {
+        0.01
+    }
+}
+
+/// The number at the start of `text` (digits, a sign, a point, a colon) and what follows it.
+fn split_number(text: &str) -> (&str, &str) {
+    let end = text.char_indices().find(|(_, c)| !(c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | ':'))).map_or(text.len(), |(i, _)| i);
+    text.split_at(end)
+}
+
+/// The width of one place of a rolling number: all digits the same, the point and colon narrow.
+fn roll_cell(c: char, size: f32) -> f32 {
+    match c {
+        '0'..='9' => size * 0.60,
+        '.' | ',' | ':' => size * 0.30,
+        '-' | '+' => size * 0.56,
+        _ => size * 0.5,
+    }
+}
+
+/// A computed number for showing: up to six decimals, without the zeros at the end.
+pub fn fmt_result(v: f64) -> String {
+    let s = format!("{:.6}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.to_string() }
 }
 
 pub fn fmt_num(v: f32) -> String {
@@ -1062,5 +1326,111 @@ mod slider_tests {
             last = frame(&mut st, &mut gfx, &mut v);
         }
         assert_eq!(knob_w(&last), rest);
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+
+    /// A painter that only writes down the text it is asked to draw: (text, x, baseline, alpha).
+    #[derive(Default)]
+    struct Words(Vec<(String, f32, f32, f32)>);
+
+    impl Draw for Words {
+        fn fill(&mut self, _: [f32; 4], _: f32, _: [f32; 3], _: f32) {}
+        fn grad(&mut self, _: [f32; 4], _: f32, _: [f32; 3], _: [f32; 3], _: f32) {}
+        fn glyph(&mut self, _: f32, _: f32, _: f32, _: &str, _: [f32; 3], _: f32) {}
+        fn text(&mut self, x: f32, y: f32, text: &str, _: f32, _: bool, _: [f32; 3], alpha: f32, _: Align) {
+            self.0.push((text.to_string(), x, y, alpha));
+        }
+    }
+
+    const R: [f32; 4] = [10.0, 10.0, 60.0, 22.0];
+
+    /// One frame of a scrubbed number over 0..100; `dt` is the time it takes. Returns the text drawn.
+    fn frame(st: &mut State, v: &mut f32, dt: f32) -> Vec<(String, f32, f32, f32)> {
+        let mut words = Words::default();
+        {
+            let mut ui = Ui::new(&mut words, st, Style::new(false, [0.2, 0.5, 1.0]), dt);
+            ui.scrub(R, v, 0.0, 100.0, "%");
+        }
+        st.end_frame(false);
+        words.0
+    }
+
+    #[test]
+    fn dragging_the_number_sideways_changes_the_value_and_shift_makes_it_finer() {
+        let mut st = State::default();
+        let mut v = 50.0;
+        frame(&mut st, &mut v, 0.016);
+        st.pointer_move([30.0, 20.0]);
+        frame(&mut st, &mut v, 0.016);
+        st.pointer_down([30.0, 20.0]);
+        frame(&mut st, &mut v, 0.016);
+        // 110 px of the 220 that make the whole range: half of it
+        st.pointer_move([140.0, 20.0]);
+        frame(&mut st, &mut v, 0.016);
+        assert!((v - 100.0).abs() < 1.5, "50 + half the range is the end: {v}");
+        st.pointer_move([30.0, 20.0]);
+        frame(&mut st, &mut v, 0.016);
+        assert!((v - 50.0).abs() < 1.5, "back where it began: {v}");
+        // a slow drag still moves it (the exact value is kept, not the rounded one)
+        for x in 31..=45 {
+            st.pointer_move([x as f32, 20.0]);
+            frame(&mut st, &mut v, 0.016);
+        }
+        assert!(v > 54.0, "15 px of slow drag: {v}");
+        // Shift: a tenth of that
+        st.mods.shift = true;
+        let at = v;
+        st.pointer_move([145.0, 20.0]);
+        frame(&mut st, &mut v, 0.016);
+        assert!((v - at - 5.0).abs() < 1.5, "100 px with Shift is 5, not 50: {} -> {}", at, v);
+        st.pointer_up();
+        let kept = v;
+        st.pointer_move([10.0, 20.0]);
+        frame(&mut st, &mut v, 0.016);
+        assert_eq!(v, kept, "the value stays when the pointer lets go");
+    }
+
+    #[test]
+    fn a_changed_digit_rolls_up_when_the_value_rises_and_down_when_it_falls() {
+        let mut st = State::default();
+        let mut v = 10.0;
+        // settled: one text for each digit, the unit after them
+        let first = frame(&mut st, &mut v, 0.016);
+        assert_eq!(first.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["1", "0", "%"]);
+        // the value goes up: the old 0 leaves upward (baseline above where it was), the new 1 comes from below
+        v = 11.0;
+        let rolling = frame(&mut st, &mut v, 0.016);
+        let base = first[1].2;
+        let old = rolling.iter().find(|w| w.0 == "0").expect("the old digit is still there");
+        let new = rolling.iter().find(|w| w.0 == "1" && w.1 == old.1).expect("the new digit comes in");
+        assert!(old.2 < base && new.2 > base, "old {} / new {} round the baseline {}", old.2, new.2, base);
+        assert!(old.3 < 1.0 && new.3 < 1.0, "both are part way");
+        // later it has settled: no old digit left
+        let mut last = Vec::new();
+        for _ in 0..40 {
+            last = frame(&mut st, &mut v, 0.05);
+        }
+        assert_eq!(last.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["1", "1", "%"]);
+        assert!(last.iter().all(|w| w.3 > 0.69 && (w.2 - base).abs() < 0.01));
+        // the value falls: the other way round
+        v = 10.0;
+        let falling = frame(&mut st, &mut v, 0.016);
+        let old = falling.iter().find(|w| w.0 == "1" && w.1 > first[0].1 + 1.0).expect("the old digit");
+        let new = falling.iter().find(|w| w.0 == "0").expect("the new digit");
+        // the old digit leaves downward, the new one comes from above
+        assert!(old.2 > base && new.2 < base, "old {} / new {} round the baseline {}", old.2, new.2, base);
+    }
+
+    #[test]
+    fn the_numbers_digits_have_one_width_and_the_unit_follows() {
+        assert_eq!(split_number("35%"), ("35", "%"));
+        assert_eq!(split_number("-0.75 px"), ("-0.75", " px"));
+        assert_eq!(split_number("Auto"), ("", "Auto"));
+        assert_eq!(roll_cell('1', 12.0), roll_cell('8', 12.0));
+        assert!(roll_cell('.', 12.0) < roll_cell('8', 12.0));
     }
 }

@@ -203,6 +203,43 @@ impl Canvas<'_> {
             }
             return;
         }
+        // about one source pixel per canvas pixel (an icon drawn at the size it was rendered for): the nearest pixel,
+        // blended, without the filter (it would only soften the picture by the fraction of a pixel it is off)
+        if level == 0 && (sx - 1.0).abs() < 0.002 && (sy - 1.0).abs() < 0.002 {
+            let (ox, oy) = ((src[0] - dest[0]).round() as i32, (src[1] - dest[1]).round() as i32);
+            let (x0, x1) = (cx0.max(-ox), cx1.min(l.w as i32 - ox));
+            if x0 >= x1 {
+                return;
+            }
+            for py in cy0..cy1 {
+                let sy = py + oy;
+                if sy < 0 || sy as usize >= l.h {
+                    continue;
+                }
+                let srow = &l.data[(sy as usize * l.w + (x0 + ox) as usize) * 4..][..(x1 - x0) as usize * 4];
+                let out = &mut self.data[(py as usize * self.w + x0 as usize) * 4..][..(x1 - x0) as usize * 4];
+                for (d, s) in out.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    if opaque_copy {
+                        d.copy_from_slice(&[s[0], s[1], s[2], if pic.replace { s[3] } else { 255 }]);
+                        continue;
+                    }
+                    let sa = (s[3] as u32 * a256) >> 8;
+                    if sa == 0 {
+                        continue;
+                    }
+                    if sa >= 255 {
+                        d.copy_from_slice(s);
+                        continue;
+                    }
+                    let inv = 256 - sa;
+                    for c in 0..3 {
+                        d[c] = (((s[c] as u32 * a256) >> 8) + ((d[c] as u32 * inv) >> 8)).min(255) as u8;
+                    }
+                    d[3] = (sa + ((d[3] as u32 * inv) >> 8)).min(255) as u8;
+                }
+            }
+            return;
+        }
         // the horizontal sampling positions do not change from row to row: work them out once
         let cols: Vec<(usize, usize, u32)> = (cx0..cx1)
             .map(|px| {

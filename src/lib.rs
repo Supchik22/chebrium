@@ -27,6 +27,7 @@
 //! calls the widgets and asks [`ui::Ui::animating`] whether another frame is needed.
 
 pub mod anim;
+pub mod calc;
 #[cfg(feature = "appmenu")]
 pub mod appmenu;
 #[cfg(feature = "app")]
@@ -45,6 +46,9 @@ pub mod layer;
 pub mod scene;
 pub mod lucide;
 pub mod mem;
+/// The Android runtime (feature `android`, built for Android only).
+#[cfg(all(feature = "android", target_os = "android"))]
+pub mod mobile;
 pub mod live;
 pub mod picture;
 #[cfg(feature = "appmenu")]

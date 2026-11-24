@@ -15,6 +15,9 @@ gpu = ["app", "wayland-client/system", "dep:wgpu", "dep:pollster", "dep:bytemuck
 # program menus in the desktop's menu bar (D-Bus)
 appmenu = ["dep:zbus"]
 
+# the Android runtime (`chebrium::mobile`): a NativeActivity window, touch; build with `--no-default-features --features android`
+android = ["dep:android-activity", "dep:ndk", "dep:log", "dep:android_logger", "dep:jni"]
+
 [dependencies]
 zbus = { version = "5", optional = true }
 ttf-parser = "0.25"
@@ -31,3 +34,12 @@ wayland-protocols = { version = "0.32", optional = true, features = ["client", "
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"], optional = true }
+# api-level-30: ANativeWindow_setFrameRate (the window asks for the panel's 120 Hz)
+ndk = { version = "0.9", optional = true, features = ["nativewindow", "api-level-30"] }
+log = { version = "0.4", optional = true }
+android_logger = { version = "0.14", optional = true }
+# calls into the Java side of the activity (finish, later the launcher's own Java pieces)
+jni = { version = "0.21", optional = true }

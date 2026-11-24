@@ -77,7 +77,7 @@ Check with `grep '"name"' chebrium/src/lucide.rs`.
 ## 4. Widgets
 
 `ui.button(r, label, primary) -> bool`, `icon_button(r, glyph, label, primary) -> bool`, `toggle(x, y, &mut bool)`,
-`slider(r, &mut f32, min, max, unit)`, `gradient_slider(r, &mut f32 /*0..1*/, &|t| rgb)`,
+`slider(r, &mut f32, min, max, unit)` (its number: drag sideways, or click to type a number or arithmetic), `number_field(r, key, &mut f32, min, max, unit)` (takes `5+5`, `5/8`, `2^10`, `sqrt(2)`, `pi/4`, `3,5*2`: shows `= result` while typed, applies on Enter; `chebrium::calc::eval` for your own fields), `gradient_slider(r, &mut f32 /*0..1*/, &|t| rgb)`,
 `segmented(r, &[labels], &mut usize) -> changed`, `text_field(r, key, &mut String) -> changed`,
 `password_field`, `begin_edit(key, text)` (start editing with everything selected, e.g. F2). Fields have a caret, selection (Shift+arrows, Ctrl+A), Home/End/Delete, Ctrl+Backspace for a word and Ctrl+C/X/V through the runtime (`State::clip_out`, `State::want_paste`, `State::insert_text`), `row(x,y,label)`, `section(x,y,label)`,
 `tinted(Tone, |ui| ..)`. `ui.changed` is set when a control changed a value this frame.
@@ -89,6 +89,14 @@ helpers (`swatch`, `pick`, `percent`, `section_icon`, `reset_link`) in `src/bin/
 `ui.slider_bare(r, &mut v, min, max) -> dragging` is the slider without the number after it (true while held, so act
 on the release). For a widget of your own: `ui.grab(key, hot) -> held` claims the pointer for a drag (key with high
 bits, not a small `id`), `ui.grabbed(key)`, and `ui.recall(key)` reads a value kept with `ui.snap` (where a drag began).
+
+**Numbers you drag, and digits that roll.** `ui.scrub(r, &mut v, min, max, "unit") -> changed` is a number you take hold of and drag
+sideways (the whole range is about 220 px, Shift makes it ten times finer; a soft pill shows on hover, the pointer is ↔). `ui.slider` uses it
+for the number after the rail, so every slider's value can be dragged too. The digits of such a number roll like an odometer: a digit that
+changes slides out while the new one comes in from below when the value went up, from above when it went down
+(`ui.rolling(key, x, y, text, size, bold, ink, alpha, dir)` is the same without the dragging; `key` is `ROLL_KEYS + n * 4096`, `n` from `ui.id()`).
+Every digit has one width, so the number does not shiver; the unit after it is plain text. The state lives in `State::anims`, which a program
+clears when its page changes, so numbers do not roll from the old page's values.
 
 ### Shared widgets (`chebrium::widgets`)
 
@@ -144,7 +152,18 @@ for just the buttons. `App::background(look)` is the glass (don't paint the wind
 
 `fn menus(&self) -> Vec<Menu>`: `Menu::new("Edit", vec![Item::new(10, "Undo").key("Ctrl+Z").enabled(b).checked(b)
 .icon("undo-2"), Item::sep(), Item::parent("Sub", vec![..])])`; handle `menu_action(id, host)`. Called every frame,
-sent only on change. Without `host.menu_bar` draw your own strip (see `draw_menu_strip` in memrium_icons).
+sent only on change. Without `host.menu_bar` the menus go in your header bar (below), or draw your own strip (see `draw_menu_strip` in memrium_icons).
+
+### Menus in the header bar (desktops with no menu bar: KDE without Global Menu, GNOME...)
+Implement `App::menus` / `App::menu_action` as for the shell's bar, then call once in the header row, before the widgets that
+come after it: `let w = chrome::header_menus(ui, host, &self.menus(), x, cy, max_w);` and continue the header at `x + w`
+(count the pointer over `[x, 0, w, bar_h]` as `used` for `chrome::integrated`). It draws File Edit View... as names with hover
+and open states, falls back to one ≡ button when the names do not fit `max_w`, returns 0 and draws nothing when
+`host.menu_bar` is true or the program has no menus. The open menu is drawn over the whole window by the runtime
+(`chrome::strip_begin` / `strip_end`; a test `Rig` that draws the app itself calls them around `app.draw` the same way), the
+window is shielded from the pointer meanwhile, arrows/Enter/Esc work, and the picked entry arrives in `menu_action`.
+`chrome::menu_names_width` tells the width the names need, to plan a toolbar (Files' `toolbar_plan` drops buttons by priority).
+Reference: `memrium_files/dolphin.rs` (`dolphin_toolbar`) and `games_ui::header_title` (the three games).
 
 ## 8. Tests without a window (`Rig` pattern)
 
@@ -246,3 +265,47 @@ Your own drawing on the card — `chebrium::scene` (feature `gpu`)
 - Never leave a new motion static: ease hovers, spring pop-ins, glide selections.
 - Keep a module per feature next to `main.rs` (`src/bin/<app>/<module>.rs`, `mod x;`) instead of growing `main.rs`
   (memrium_icons main.rs is already ~3800 lines).
+
+## 12. Desktop widgets that are programs of their own
+
+A widget on the desktop does not have to be compiled into the shell. Any chebrium app can be one; the shell starts it, puts
+its window on the desktop and moves it. Reference: `widgets/src/disk.rs` (a whole widget in about 130 lines, with a test).
+
+**What you write**
+- An ordinary app with `Config::new("Title", "memrium.widget.<name>").size(w, h).resizable(false).decorations(Decorations::None)`.
+  The app id decides everything: `memrium.widget.<name>` is the widget `<name>`.
+- `App::background` returns `([0.0; 3], 0.0)`: the **shell draws the glass card** behind the window, in the theme's look, so the
+  program paints only what lies on the card (text, bars, pictures) with `ui.ink` / `ui.accent`. A widget that is all
+  its own picture (a record, big glass digits) says `card = false` in its manifest.
+- Keep it asleep when nothing changes: wake it with a `Waker` from a thread (`App::start`), refresh in `App::tick`, set
+  `host.redraw` only while something animates.
+- Pointer events arrive as in any window (hover, clicks, wheel). The widget never gets the keyboard (it is never focused).
+  In edit mode the shell takes the pointer to move the widget; the right button opens the shell's widget menu.
+
+**The manifest** `<name>.toml` (what the shell must know before the program runs):
+
+```toml
+label = "Disk (program)"        # name in the "Add Widget" list (default: <name>)
+exec  = "memrium_widget_disk"   # next to the shell's binary, or on PATH (default: memrium_widget_<name>)
+size  = [270, 84]               # logical px until the window tells its own size (the window's size wins)
+card  = true                    # the shell's glass card behind it (default)
+```
+
+Manifests are read at the shell's start from `$MEMRIUM_WIDGETS` (a `:` list), `~/.local/share/memrium/widgets`, `../share/memrium/widgets`
+next to the shell binary (the Nix package puts them there), `widgets/manifests` of a checkout run from `target/<profile>`, and
+`$XDG_DATA_DIRS/memrium/widgets`. The first place that has a name wins.
+
+**How the shell treats it** (`src/bin/memrium_compositor/desk_apps.rs`)
+- The desktop's right-click menu has **Add Widget** with every installed manifest. The entry is `[[desk_widgets]] kind = "ext:<name>"`
+  with a `uid` in `config.toml`; the shell starts the program for each entry, once per session (a program that exits is not
+  started again: take the widget off and add it again). A program started by hand is put on the desktop the same way.
+- Its window is an xdg toplevel with `Win::desk` (and `or`, the flag that keeps a window out of the Dock, Alt-Tab, the overview,
+  focus and the desktop switch): the lowest windows, no frame or shadow, on every desktop, above the shell's own widgets,
+  below every other window, and it fades in the overview. Minimize, maximize, fullscreen, move and resize requests are ignored.
+- Dragging in edit mode changes the entry (snapping, guides and the "−" are the same as for the built-in widgets); the window
+  follows each frame. Taking the entry off closes the window and stops the program the shell started.
+- Look at one headless (the widget starts by itself from a config with the entry):
+  `XDG_CONFIG_HOME=<dir> target/release/memrium_compositor --headless --shot out.png --after-ms 5000` where
+  `<dir>/memrium/config.toml` holds `[[desk_widgets]]`, `kind = "ext:disk"`, `x = 300.0`, `y = 200.0`.
+- Not done: restarting a widget that crashed, a widget with its own settings page in Settings (it can keep a file of its own
+  or draw its own controls), a picture of an external widget in Fettle's Widgets tab (it is added from the desktop menu).

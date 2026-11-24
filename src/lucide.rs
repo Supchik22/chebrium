@@ -266,6 +266,7 @@ pub const ICONS: &[(&str, &str)] = &[
 ];
 
 /// Atlas layout used by the shader: `ATLAS_COLS` x `ATLAS_COLS` cells of `CELL` px, with `MIPS` mip levels.
+/// (A 257th icon does not fit: more need a bigger grid here and the same in `src/glass.wgsl`, kind of the glyphs.)
 pub const ATLAS_COLS: u32 = 16;
 pub const CELL: u32 = 64;
 pub const MIPS: u32 = 4;

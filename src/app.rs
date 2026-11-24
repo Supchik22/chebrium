@@ -251,6 +251,8 @@ pub struct Host {
     /// the desktop's menu bar shows this program's `App::menus` (set by the runtime): the program can leave its own
     /// mode pickers and option buttons out of the window
     pub menu_bar: bool,
+    /// the program's menus drawn in its header when the desktop has no bar for them (see `chrome::header_menus`)
+    pub strip: crate::chrome::MenuStrip,
     /// the window has the keyboard focus (set by the runtime)
     pub activated: bool,
     /// put this text on the clipboard
@@ -853,7 +855,12 @@ impl<A: App + 'static> Runtime<A> {
         // the widgets draw into a recording; nothing is painted yet
         let mut recorder = Recorder::new(&mut self.gfx, fs);
         let mut ui = Ui::new(&mut recorder, &mut self.state, style, dt);
+        // a menu of the header bar is over everything: the program draws under it, deaf to the pointer
+        let held = crate::chrome::strip_begin(&mut ui, &mut self.host);
         self.app.draw(&mut ui, [self.width as f32, self.height as f32], &mut self.host);
+        if let Some(id) = crate::chrome::strip_end(&mut ui, &mut self.host, held, [self.width as f32, self.height as f32]) {
+            self.app.menu_action(id, &mut self.host);
+        }
         let seen = ui.edit_seen;
         let mut cmds = recorder.cmds;
         // a picture on the card goes under the window: its own pixels are left see-through for it
@@ -1039,6 +1046,23 @@ impl<A: App + 'static> Runtime<A> {
     }
 
     fn on_key(&mut self, event: KeyEvent) {
+        // an open menu of the header bar takes the arrows, Enter and Esc; the program does not see keys meanwhile
+        if let Some(pop) = self.host.strip.pop.as_mut() {
+            let key = match event.keysym {
+                Keysym::Return | Keysym::KP_Enter => Some(Key::Enter),
+                Keysym::Escape => Some(Key::Esc),
+                Keysym::Up => Some(Key::Up),
+                Keysym::Down => Some(Key::Down),
+                Keysym::Left => Some(Key::Left),
+                Keysym::Right => Some(Key::Right),
+                _ => None,
+            };
+            if let Some(k) = key {
+                pop.key(k);
+            }
+            self.schedule();
+            return;
+        }
         // a program that reads the keyboard itself gets the key as it is
         let serial = self.input_serial;
         if self.app.raw_key(&event, &self.mods, serial, &mut self.host) {
