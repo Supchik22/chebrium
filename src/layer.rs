@@ -10,6 +10,9 @@
 //! The integrated card is used: the picture is only sampled, and the dedicated one would be woken for nothing.
 //! `CHEBRIUM_NO_GPU=1` keeps the picture on the processor.
 
+/// The droplet glass in WGSL (`drop_optics`, `drop_light`, `DropP`), for programs that draw it in their own shaders.
+pub const DROP_WGSL: &str = include_str!("drop.wgsl");
+
 use crate::live::{Frame, LiveLayer, PixelFormat};
 use crate::record::GlassRect;
 use crate::picture::{PictureLayer, Pic};
@@ -43,6 +46,11 @@ struct Params {
     // a correction (flags bit 2): [gain r, gain g, gain b, gamma], [black, white, sharpen, saturation]
     grade: vec4<f32>,
     grade2: vec4<f32>,
+    // the droplet glass (`drop.wgsl`'s `DropP`); e.w = 1 when the glass is a droplet
+    drop_a: vec4<f32>,
+    drop_b: vec4<f32>,
+    drop_c: vec4<f32>,
+    drop_e: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -270,8 +278,24 @@ fn fs(v: V) -> @location(0) vec4<f32> {
     if (p.flags & 16u) != 0u {
         c = vec4(keep_person(v.uv, c.rgb), c.a);
     }
+    // a light on the face (flags bit 5)
+    if (p.flags & 32u) != 0u {
+        c = vec4(studio(v.uv, c.rgb), c.a);
+    }
     // premultiplied, thinned out by the picture's own opacity
     return c * p.alpha;
+}
+
+// a soft key light on the face at look2 (centre, half size, in frame uv) with strength look.z, and what the mask does
+// not cover dimmed by look.w: a fill that lifts shadows and middle tones (1 - (1 - c)^k) and never clips what is bright
+fn studio(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+    let m = smoothstep(0.30, 0.70, textureSampleLevel(mask, smooth_s, uv, 0.0).r);
+    let d = (uv - p.look2.xy) / max(p.look2.zw, vec2(0.001));
+    // full over the face, fading over the neck and shoulders; a little spill past the person's edge
+    let k = p.look.z * exp(-0.55 * dot(d, d)) * mix(0.25, 1.0, m);
+    var x = vec3(1.0) - pow(max(vec3(1.0) - c, vec3(0.0)), vec3(1.0 + 1.4 * k));
+    x *= vec3(1.0 + 0.05 * k, 1.0 + 0.01 * k, 1.0 - 0.04 * k);
+    return clamp(x * (1.0 - 0.55 * p.look.w * (1.0 - m)), vec3(0.0), vec3(1.0));
 }
 
 // the correction: white balance and exposure by a gain per channel, the levels, the middle tones lifted, the colour
@@ -400,6 +424,23 @@ fn fs_glass(v: V) -> @location(0) vec4<f32> {
     let short_side = min(hf.x, hf.y) * 2.0;
     let bezel = min(min(p.look.z * sc, short_side * 0.5), short_side * 0.45);
     let refr = min(p.look.y * sc, min(bezel * 1.15, short_side * 0.45));
+    if p.drop_e.w > 0.5 {
+        let d = DropP(p.drop_a, p.drop_b, vec4(p.drop_c.x * sc, p.drop_c.y * sc, p.drop_c.z * sc, p.drop_c.w), p.drop_e);
+        let o = drop_optics(depth, max(bezel, 1.0), refr * 0.9, clamp(p.look.w * 2.0, 0.0, 0.6), n, d.a.x);
+        let br = p.look.x * sc * 1.1;
+        let br_rim = max(br * (1.0 - d.a.w * sqrt(o.s)), 1.0);
+        var c: vec3<f32>;
+        if o.s < 0.002 {
+            c = blur_px(pos, max(br, 1.0));
+        } else {
+            c = vec3(blur_px(pos + o.r, br_rim).r, blur_px(pos + o.g, br_rim).g, blur_px(pos + o.bl, br_rim).b);
+        }
+        c = drop_mix(c, blur_px(pos + o.mirror, br * 1.5 + 2.0 * sc), o, d);
+        c = mix(vec3(luma(c)), c, select(p.look2.z, 1.15, p.look2.z <= 0.0));
+        c = mix(c, p.tint.rgb, p.tint.a) + d.a.z;
+        c = drop_light(c, depth, max(bezel, 1.0), n, d, p.look2.x, sc);
+        return vec4(clamp(c, vec3(0.0), vec3(1.0)) * cov, cov);
+    }
     let t = depth / max(bezel, 1.0);
     // (the square of the distance to the band's inner limit: the convex-lens profile bends only the last pixel or two)
     let k = 1.0 - clamp(t, 0.0, 1.0);
@@ -456,6 +497,7 @@ struct Params {
     border: [f32; 4],
     grade: [f32; 4],
     grade2: [f32; 4],
+    drop: [[f32; 4]; 4],
 }
 
 /// What was drawn last: when nothing differs, the frame is not drawn again.
@@ -474,6 +516,8 @@ struct Drawn {
     grade: Option<crate::live::Grade>,
     /// FSR on, its sharpness, the mask shown and the blur radius (as bits): what else changes how a frame looks
     fx: (bool, u32, u64, u32),
+    /// the light on the face and the mask it was found in
+    light: Option<(u64, crate::live::Light)>,
 }
 
 /// The textures a live frame is written into: the same ones for every frame of a format and size.
@@ -567,7 +611,7 @@ impl GpuLayer {
             view_formats: vec![],
         };
 
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("picture"), source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{SHADER_GLASS}").into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("picture"), source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{SHADER_GLASS}{}", include_str!("drop.wgsl")).into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("picture"),
             entries: &[
@@ -702,7 +746,7 @@ impl GpuLayer {
     /// nothing presented) when it looks as it did last time.
     pub fn render(&mut self, size: [u32; 2], scale: f32, l: &PictureLayer, glass: &[GlassRect]) -> Result<(), String> {
         let rect = [l.dest[0] * scale, l.dest[1] * scale, l.dest[2] * scale, l.dest[3] * scale];
-        let now = Drawn { live: false, scene: false, mirror: false, pic: l.pic.id, size, rect, src: l.src, alpha: l.alpha, ground: l.ground, grade: None, fx: (false, 0, 0, 0) };
+        let now = Drawn { live: false, scene: false, mirror: false, pic: l.pic.id, size, rect, src: l.src, alpha: l.alpha, ground: l.ground, grade: None, fx: (false, 0, 0, 0), light: None };
         if self.drawn == Some(now) && self.drawn_glass == glass {
             return Ok(());
         }
@@ -735,6 +779,7 @@ impl GpuLayer {
             border: [0.0; 4],
             grade: [1.0, 1.0, 1.0, 1.0],
             grade2: [0.0, 1.0, 0.0, 1.0],
+            drop: [[0.0; 4]; 4],
         };
         self.paint(params, &tex.view, &self.dummy, &self.dummy, l.ground, glass, scale)?;
         self.drawn = Some(now);
@@ -746,7 +791,7 @@ impl GpuLayer {
     /// version, the size and the glass are what they were.
     pub fn render_scene(&mut self, size: [u32; 2], scale: f32, l: &crate::scene::SceneLayer, glass: &[GlassRect]) -> Result<(), String> {
         let rect = [l.dest[0] * scale, l.dest[1] * scale, l.dest[2] * scale, l.dest[3] * scale];
-        let now = Drawn { live: false, scene: true, mirror: false, pic: l.version, size, rect, src: [0.0; 4], alpha: 1.0, ground: l.ground, grade: None, fx: (false, 0, 0, 0) };
+        let now = Drawn { live: false, scene: true, mirror: false, pic: l.version, size, rect, src: [0.0; 4], alpha: 1.0, ground: l.ground, grade: None, fx: (false, 0, 0, 0), light: None };
         if self.drawn == Some(now) && self.drawn_glass == glass {
             return Ok(());
         }
@@ -792,6 +837,7 @@ impl GpuLayer {
             border: [0.0; 4],
             grade: [1.0, 1.0, 1.0, 1.0],
             grade2: [0.0, 1.0, 0.0, 1.0],
+            drop: [[0.0; 4]; 4],
         };
         let target = self.scene_target.as_ref().map(|t| &t.1).ok_or("no scene texture")?;
         self.paint(params, target, &self.dummy, &self.dummy, l.ground, glass, scale)?;
@@ -894,18 +940,18 @@ impl GpuLayer {
         let f = &l.frame;
         let rect = [l.dest[0] * scale, l.dest[1] * scale, l.dest[2] * scale, l.dest[3] * scale];
         let fx = (l.fsr, l.fsr_stops.to_bits(), l.blur.as_ref().map_or(0, |b| b.0.id), l.blur.as_ref().map_or(0, |b| b.1.to_bits()));
-        let now = Drawn { live: true, scene: false, mirror: l.mirror, pic: f.id, size, rect, src: l.src, alpha: l.alpha, ground: l.ground, grade: l.grade, fx };
+        let now = Drawn { live: true, scene: false, mirror: l.mirror, pic: f.id, size, rect, src: l.src, alpha: l.alpha, ground: l.ground, grade: l.grade, fx, light: l.light.as_ref().map(|(m, li)| (m.id, *li)) };
         if self.drawn == Some(now) && self.drawn_glass == glass {
             return Ok(());
         }
         self.live_textures(f)?;
         self.live_upload(f);
-        if let Some((m, _)) = &l.blur {
+        if let Some(m) = l.blur.as_ref().map(|b| &b.0).or(l.light.as_ref().map(|li| &li.0)) {
             self.mask_upload(m);
         }
         self.fit_surface(size);
         let Some(t) = &self.live else { return Err("no live textures".into()) };
-        let mask_view = self.mask_tex.as_ref().filter(|_| l.blur.is_some()).map(|m| &m.1).unwrap_or(&self.dummy);
+        let mask_view = self.mask_tex.as_ref().filter(|_| l.blur.is_some() || l.light.is_some()).map(|m| &m.1).unwrap_or(&self.dummy);
         let (fw, fh) = (f.w as f32, f.h as f32);
         let (mut u0, mut u1) = (l.src[0] / fw, (l.src[0] + l.src[2]) / fw);
         if l.mirror {
@@ -924,19 +970,20 @@ impl GpuLayer {
                 PixelFormat::Nv12 => 1,
                 PixelFormat::Yuyv => 2,
             },
-            flags: f.color.limited as u32 | (f.color.bt709 as u32) << 1 | if l.grade.is_some() { 4 } else { 0 } | if l.fsr && k > 1.05 && k <= 3.0 { 8 } else { 0 } | if l.blur.is_some() { 16 } else { 0 },
+            flags: f.color.limited as u32 | (f.color.bt709 as u32) << 1 | if l.grade.is_some() { 4 } else { 0 } | if l.fsr && k > 1.05 && k <= 3.0 { 8 } else { 0 } | if l.blur.is_some() { 16 } else { 0 } | if l.light.is_some() { 32 } else { 0 },
             _pad: 0,
             pic: rect,
             ground: [l.ground[0], l.ground[1], l.ground[2], 1.0],
             glass: [0.0; 4],
             gfx: [0.0, k, 0.0, 0.0],
             bx: [0.0; 4],
-            look: [l.fsr_stops, l.blur.as_ref().map_or(0.0, |b| b.1), 0.0, 0.0],
-            look2: [0.0; 4],
+            look: [l.fsr_stops, l.blur.as_ref().map_or(0.0, |b| b.1), l.light.as_ref().map_or(0.0, |li| li.1.strength), l.light.as_ref().map_or(0.0, |li| li.1.dim)],
+            look2: l.light.as_ref().map_or([0.0; 4], |li| li.1.face),
             tint: [0.0; 4],
             border: [0.0; 4],
             grade: [1.0, 1.0, 1.0, 1.0],
             grade2: [0.0, 1.0, 0.0, 1.0],
+            drop: [[0.0; 4]; 4],
         };
         if let Some(g) = l.grade {
             params.grade = [g.gain[0], g.gain[1], g.gain[2], g.gamma];
@@ -968,6 +1015,7 @@ impl GpuLayer {
             q.look2 = [g.look[4], g.look[5], g.look[6], crate::canvas::corner_smoothing()];
             q.tint = g.tint;
             q.border = g.border;
+            q.drop = g.drop.map_or([[0.0; 4]; 4], |v| [[v[0], v[1], v[2], v[3]], [v[4], v[5], v[6], v[7]], [v[8], v[9], v[10], v[11]], [v[12], v[13], v[14], 1.0]]);
             bytes[(i + 1) * stride..(i + 1) * stride + size].copy_from_slice(bytemuck::bytes_of(&q));
         }
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("picture"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM });
@@ -1039,7 +1087,7 @@ mod tests {
         let _one = crate::MEMORY_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(off) = crate::scene::Offscreen::new(true) else { return };
         off.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _ = off.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("picture"), source: wgpu::ShaderSource::Wgsl(format!("{}{}", super::SHADER, super::SHADER_GLASS).into()) });
+        let _ = off.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("picture"), source: wgpu::ShaderSource::Wgsl(format!("{}{}{}", super::SHADER, super::SHADER_GLASS, include_str!("drop.wgsl")).into()) });
         let err = pollster::block_on(off.device.pop_error_scope());
         assert!(err.is_none(), "{err:?}");
     }

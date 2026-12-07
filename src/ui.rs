@@ -289,6 +289,8 @@ pub struct Ui<'a> {
     mask: bool,
     /// the field draws no plate of its own (it sits on one the program drew: a glass composer)
     bare: bool,
+    /// the size of the letters in a text field
+    field_text: f32,
     /// a control changed a value this frame
     pub changed: bool,
     anim: &'a mut Anims,
@@ -299,7 +301,7 @@ pub struct Ui<'a> {
 impl<'a> Ui<'a> {
     pub fn new(d: &'a mut dyn Draw, state: &'a mut State, style: Style, dt: f32) -> Ui<'a> {
         let State { mouse, held, click, double, mods, scroll, touch, drag, edit, edit_end, edit_cur, edit_sel, anims, cursor, .. } = state;
-        Ui { d, mouse: *mouse, held: *held, click: *click, double: *double, mods: *mods, scroll: *scroll, touch: *touch, drag, edit, edit_end, edit_cur, edit_sel, edit_seen: false, ink: style.ink, accent: style.accent, dark: style.dark, controls: style.controls, tint: None, next: 0, mask: false, bare: false, changed: false, anim: anims, cursor, dt }
+        Ui { d, mouse: *mouse, held: *held, click: *click, double: *double, mods: *mods, scroll: *scroll, touch: *touch, drag, edit, edit_end, edit_cur, edit_sel, edit_seen: false, ink: style.ink, accent: style.accent, dark: style.dark, controls: style.controls, tint: None, next: 0, mask: false, bare: false, field_text: 12.5, changed: false, anim: anims, cursor, dt }
     }
 
     /// Start editing the text field `key` with `text` already in it (rename on F2, say).
@@ -441,6 +443,11 @@ impl<'a> Ui<'a> {
 
     /// A panel of glass for what floats over content (a control pill, a tooltip): over the program's own picture it
     /// blurs and bends what is behind it. (The software painter cannot see other windows; the shell frosts those.)
+    /// A menu's sheet of glass; false where there is none and the menu is to paint its own (see `Draw::menu_glass`).
+    pub fn menu_glass(&mut self, r: [f32; 4], radius: f32, strength: f32) -> bool {
+        self.d.menu_glass(r, radius, strength, self.dark)
+    }
+
     pub fn glass(&mut self, r: [f32; 4], radius: f32, strength: f32) {
         self.d.glass(r, radius, strength, self.dark);
     }
@@ -546,6 +553,14 @@ impl<'a> Ui<'a> {
         changed
     }
 
+    /// [`Ui::text_field_bare`] with letters of `size` px instead of the usual 12.5.
+    pub fn text_field_bare_sized(&mut self, r: [f32; 4], key: &str, value: &mut String, size: f32) -> bool {
+        let usual = std::mem::replace(&mut self.field_text, size);
+        let changed = self.text_field_bare(r, key, value);
+        self.field_text = usual;
+        changed
+    }
+
     /// A field for a number that also takes arithmetic: `5+5`, `5/8`, `(2+3)*4`, `2^10`, `sqrt(2)`, `pi/4`, a comma or a
     /// point as the decimal mark (see [`crate::calc`]). It shows the value with `unit` after it; while it is being typed,
     /// an expression's result is shown greyed at the right end, and Enter (or a click elsewhere) puts the result, kept
@@ -580,6 +595,7 @@ impl<'a> Ui<'a> {
 
     /// A single-line text field. Click to edit, Enter or a click elsewhere to apply, Esc to cancel.
     pub fn text_field(&mut self, r: [f32; 4], key: &str, value: &mut String) -> bool {
+        let size = self.field_text;
         let mut changed = false;
         let mut active = self.edit.as_ref().is_some_and(|(k, _)| k == key);
         if active {
@@ -618,7 +634,7 @@ impl<'a> Ui<'a> {
                     let n = buf.chars().count();
                     for i in 0..=n {
                         let prefix: String = buf.chars().take(i).collect();
-                        let w = if self.mask { self.measure_raw(&"•".repeat(i), 12.5, false) } else { self.measure_raw(&prefix, 12.5, false) };
+                        let w = if self.mask { self.measure_raw(&"•".repeat(i), size, false) } else { self.measure_raw(&prefix, size, false) };
                         if (w - want).abs() < best.0 {
                             best = ((w - want).abs(), i);
                         }
@@ -662,15 +678,15 @@ impl<'a> Ui<'a> {
                 if let Some(a) = *self.edit_sel {
                     let (lo, hi) = (a.min(cur), a.max(cur).min(len));
                     if lo != hi {
-                        let (xa, xb) = (x0 + self.measure_raw(&before(lo), 12.5, false), x0 + self.measure_raw(&before(hi), 12.5, false));
+                        let (xa, xb) = (x0 + self.measure_raw(&before(lo), size, false), x0 + self.measure_raw(&before(hi), size, false));
                         self.fill([xa, r[1] + 4.0, xb - xa, r[3] - 8.0], 3.0, self.accent, 0.4);
                     }
                 }
-                self.text_raw(x0, r[1] + r[3] / 2.0 + 4.5, &hide(&buf, mask), 12.5, false, self.ink, 0.95, Align::Left);
-                let cx = x0 + self.measure_raw(&before(cur), 12.5, false);
+                self.text_raw(x0, r[1] + r[3] / 2.0 + 4.5, &hide(&buf, mask), size, false, self.ink, 0.95, Align::Left);
+                let cx = x0 + self.measure_raw(&before(cur), size, false);
                 self.fill([cx, r[1] + 5.0, 1.5, r[3] - 10.0], 0.0, self.ink, 0.9);
             }
-            _ => self.text_raw(r[0] + 9.0, r[1] + r[3] / 2.0 + 4.5, &hide(value, mask), 12.5, false, self.ink, 0.95, Align::Left),
+            _ => self.text_raw(r[0] + 9.0, r[1] + r[3] / 2.0 + 4.5, &hide(value, mask), size, false, self.ink, 0.95, Align::Left),
         }
         if changed {
             self.changed = true;
@@ -849,6 +865,59 @@ impl<'a> Ui<'a> {
             *on = !*on;
             self.changed = true;
         }
+    }
+
+    /// A check box with its label to the right; the whole row (box and words) is the target. `y` is the top of the 20 px row.
+    pub fn checkbox(&mut self, x: f32, y: f32, label: &str, on: &mut bool) {
+        let w = 28.0 + self.measure(label, 13.0, false);
+        let hov = self.hit([x, y, w, 20.0]);
+        if hov {
+            self.want_cursor(Cursor::Pointer);
+        }
+        let key = self.id() * 64;
+        let t = self.ease(key, if *on { 1.0 } else { 0.0 }, 18.0);
+        let r = [x, y + 1.0, 18.0, 18.0];
+        let (ink, accent) = (self.ink, self.accent);
+        // an empty bed that the accent grows over, a hairline ring while it is off
+        self.fill(r, 5.0, ink, if hov { 0.20 } else { 0.13 });
+        self.fill([r[0] + 1.0, r[1] + 1.0, 16.0, 16.0], 4.0, if self.dark { [0.13, 0.13, 0.17] } else { [1.0; 3] }, 1.0 - t);
+        if t > 0.01 {
+            let grow = 18.0 * (0.55 + 0.45 * t);
+            self.fill([r[0] + (18.0 - grow) / 2.0, r[1] + (18.0 - grow) / 2.0, grow, grow], 5.0 * grow / 18.0, accent, t);
+            self.glyph(r[0] + 9.0, r[1] + 9.0, 13.0 * (0.6 + 0.4 * t), "check", [1.0; 3], t);
+        }
+        self.text(x + 28.0, y + 14.5, label, 13.0, false, ink, 0.92, Align::Left);
+        if self.click && hov {
+            *on = !*on;
+            self.changed = true;
+        }
+    }
+
+    /// A radio button with its label; picks `index` in `sel` when it is clicked. Returns true when it was.
+    pub fn radio(&mut self, x: f32, y: f32, label: &str, sel: &mut usize, index: usize) -> bool {
+        let w = 28.0 + self.measure(label, 13.0, false);
+        let hov = self.hit([x, y, w, 20.0]);
+        if hov {
+            self.want_cursor(Cursor::Pointer);
+        }
+        let key = self.id() * 64;
+        let on = *sel == index;
+        let t = self.ease(key, if on { 1.0 } else { 0.0 }, 18.0);
+        let (ink, accent) = (self.ink, self.accent);
+        self.fill([x, y + 1.0, 18.0, 18.0], 9.0, ink, if hov { 0.20 } else { 0.13 });
+        self.fill([x + 1.0, y + 2.0, 16.0, 16.0], 8.0, if self.dark { [0.13, 0.13, 0.17] } else { [1.0; 3] }, 1.0 - t);
+        if t > 0.01 {
+            self.fill([x, y + 1.0, 18.0, 18.0], 9.0, accent, t);
+            let d = 7.0 * t;
+            self.fill([x + 9.0 - d / 2.0, y + 10.0 - d / 2.0, d, d], d / 2.0, [1.0; 3], t);
+        }
+        self.text(x + 28.0, y + 14.5, label, 13.0, false, ink, 0.92, Align::Left);
+        if self.click && hov && !on {
+            *sel = index;
+            self.changed = true;
+            return true;
+        }
+        false
     }
 
     /// Horizontal slider; `r` is the track area. The number after it is a handle too (see `scrub`): drag it sideways to change the

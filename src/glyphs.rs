@@ -34,6 +34,19 @@ pub struct Font {
     /// The advances (font units, plus one; 0 = not looked up yet) of the first `ADVANCES` code points: Latin, Greek and
     /// Cyrillic. Measuring text is done many times a frame, and every look-up walks the font's character map.
     advances: Arc<[std::sync::atomic::AtomicU32]>,
+    /// kerning of glyph pairs (first id << 16 | second id), font units
+    kerns: Arc<std::sync::Mutex<std::collections::HashMap<u32, i16>>>,
+}
+
+/// An outline is read for its box alone.
+struct Nothing;
+
+impl OutlineBuilder for Nothing {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
 }
 
 /// How many code points have their advance remembered (up to the end of Cyrillic).
@@ -42,12 +55,21 @@ const ADVANCES: usize = 0x530;
 impl Font {
     /// A font that is part of the program (`include_bytes!`).
     pub fn from_static(bytes: &'static [u8]) -> Option<Font> {
-        Face::parse(bytes, 0).ok().map(|f| Font { face: Arc::new(f), advances: (0..ADVANCES).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+        Face::parse(bytes, 0).ok().map(|f| Font { face: Arc::new(f), advances: (0..ADVANCES).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kerns: Default::default() })
     }
 
     /// A font read from a file. The bytes are kept for the rest of the run: a font is loaded once and used until exit.
     pub fn from_vec(bytes: Vec<u8>) -> Option<Font> {
         Font::from_static(Box::leak(bytes.into_boxed_slice()))
+    }
+
+    /// Face `index` of a file, set to `weight` when it is a variable font (one file for every weight).
+    pub fn from_face(bytes: Vec<u8>, index: u32, weight: f32) -> Option<Font> {
+        let mut face = Face::parse(Box::leak(bytes.into_boxed_slice()), index).ok()?;
+        if face.is_variable() {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
+        }
+        Some(Font { face: Arc::new(face), advances: (0..ADVANCES).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kerns: Default::default() })
     }
 
     /// The glyph index of `c`; 0 when the font does not have it.
@@ -84,13 +106,70 @@ impl Font {
 
     /// Metrics and the pixel box of the glyph's outline: (metrics, left, top) in pixels, y down from the baseline.
     fn measure(&self, c: char, px: f32) -> (Metrics, i32, i32) {
+        self.measure_at(c, px, 0.0)
+    }
+
+    /// The same for a glyph drawn `dx` pixels (0 .. 1) right of a whole pixel.
+    fn measure_at(&self, c: char, px: f32, dx: f32) -> (Metrics, i32, i32) {
         let k = self.scale(px);
         let Some(id) = self.face.glyph_index(c) else { return (Metrics::default(), 0, 0) };
         let advance_width = self.face.glyph_hor_advance(id).map_or(0.0, |a| a as f32 * k);
-        let Some(b) = self.face.glyph_bounding_box(id) else { return (Metrics { advance_width, ..Default::default() }, 0, 0) };
-        let (x0, x1) = ((b.x_min as f32 * k).floor() as i32, (b.x_max as f32 * k).ceil() as i32);
+        // (a variable font's stored box is that of its usual weight: the outline as drawn has its own)
+        let b = if self.face.is_variable() { self.face.outline_glyph(id, &mut Nothing) } else { self.face.glyph_bounding_box(id) };
+        let Some(b) = b else { return (Metrics { advance_width, ..Default::default() }, 0, 0) };
+        let (x0, x1) = ((b.x_min as f32 * k + dx).floor() as i32, (b.x_max as f32 * k + dx).ceil() as i32);
         let (y0, y1) = ((b.y_min as f32 * k).floor() as i32, (b.y_max as f32 * k).ceil() as i32);
         (Metrics { xmin: x0, ymin: y0, width: (x1 - x0).max(0) as usize, height: (y1 - y0).max(0) as usize, advance_width }, x0, y1)
+    }
+
+    /// The pair adjustment (pixels, usually negative) between `a` and the `b` that follows it: the `kern` feature of the
+    /// font's GPOS table, else its old `kern` table. Remembered per pair, as measuring is done many times a frame.
+    pub fn kern(&self, a: char, b: char, px: f32) -> f32 {
+        let (Some(ga), Some(gb)) = (self.face.glyph_index(a), self.face.glyph_index(b)) else { return 0.0 };
+        let key = (ga.0 as u32) << 16 | gb.0 as u32;
+        let units = {
+            let mut m = self.kerns.lock().unwrap_or_else(|e| e.into_inner());
+            *m.entry(key).or_insert_with(|| self.pair_units(ga, gb))
+        };
+        units as f32 * self.scale(px)
+    }
+
+    fn pair_units(&self, a: ttf_parser::GlyphId, b: ttf_parser::GlyphId) -> i16 {
+        use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
+        if let Some(gpos) = self.face.tables().gpos {
+            if let Some(feature) = gpos.features.find(ttf_parser::Tag::from_bytes(b"kern")) {
+                for li in feature.lookup_indices {
+                    let Some(lookup) = gpos.lookups.get(li) else { continue };
+                    for sub in lookup.subtables.into_iter::<PositioningSubtable>() {
+                        let PositioningSubtable::Pair(pair) = sub else { continue };
+                        let found = match pair {
+                            PairAdjustment::Format1 { coverage, sets } => coverage.get(a).and_then(|i| sets.get(i)).and_then(|set| set.get(b)).map(|(v, _)| v.x_advance),
+                            PairAdjustment::Format2 { coverage, classes, matrix } => {
+                                if coverage.get(a).is_none() {
+                                    None
+                                } else {
+                                    matrix.get((classes.0.get(a), classes.1.get(b))).map(|(v, _)| v.x_advance)
+                                }
+                            }
+                        };
+                        if let Some(v) = found {
+                            if v != 0 {
+                                return v;
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+        }
+        if let Some(kern) = self.face.tables().kern {
+            for st in kern.subtables.into_iter().filter(|t| t.horizontal && !t.has_state_machine) {
+                if let Some(v) = st.glyphs_kerning(a, b) {
+                    return v;
+                }
+            }
+        }
+        0
     }
 
     pub fn horizontal_line_metrics(&self, px: f32) -> Option<LineMetrics> {
@@ -100,13 +179,19 @@ impl Font {
 
     /// The glyph as 8-bit coverage (`width` x `height`, top row first) with its metrics.
     pub fn rasterize(&self, c: char, px: f32) -> (Metrics, Vec<u8>) {
-        let (m, left, top) = self.measure(c, px);
+        self.rasterize_at(c, px, 0.0)
+    }
+
+    /// The glyph as it falls when its origin lies `dx` pixels (0 .. 1) right of a whole pixel: text placed on fractions of
+    /// a pixel keeps its spacing even instead of every letter snapping to the grid. `xmin` is from the whole pixel.
+    pub fn rasterize_at(&self, c: char, px: f32, dx: f32) -> (Metrics, Vec<u8>) {
+        let (m, left, top) = self.measure_at(c, px, dx);
         if m.width == 0 || m.height == 0 {
             return (m, Vec::new());
         }
         let Some(id) = self.face.glyph_index(c) else { return (m, Vec::new()) };
         let k = self.scale(px);
-        let mut path = Path { pb: tiny_skia::PathBuilder::new(), k, left: left as f32, top: top as f32 };
+        let mut path = Path { pb: tiny_skia::PathBuilder::new(), k, left: left as f32 - dx, top: top as f32 };
         if self.face.outline_glyph(id, &mut path).is_none() {
             return (m, Vec::new());
         }

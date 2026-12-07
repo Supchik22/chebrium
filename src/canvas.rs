@@ -46,13 +46,96 @@ pub struct GlassLook {
     pub tint: [f32; 4],
     pub border: [f32; 4],
     pub dark: bool,
+    /// the droplet glass (`Appearance::glass_drop`); `None` draws the plain lens
+    pub drop: Option<[f32; 15]>,
+}
+
+/// The droplet as the shell is tuned (`DropGlass::default` and the liquid style), for programs without a shell's word.
+pub const DROP: [f32; 15] = [3.0, 1.0, 0.015, 0.8, -0.215, -0.9766, 0.42, 1.0, 2.8, 1.3, 18.0, 1.0, 3.0, 0.25, 6.0];
+
+/// What the droplet does to a ray at one depth: the same for every point at that depth, only the edge normal turns it.
+/// So the processor works it out once for each half pixel of depth (`drop.wgsl`'s `drop_optics`).
+#[derive(Clone, Copy, Default)]
+struct DropRay {
+    s: f32,
+    /// how far along the edge normal red, green, blue and the reflection are read
+    at: [f32; 4],
+    fres: f32,
+    ggx: f32,
+    /// the bright line and the swell behind it, and the dark line with the soft shade (before the sides are weighed in)
+    line: f32,
+    swell: f32,
+    dark: f32,
+}
+
+impl DropRay {
+    fn at(depth: f32, bezel: f32, reach: f32, ab: f32, d: &[f32; 15], px: f32) -> DropRay {
+        let s = (1.0 - (depth / bezel).clamp(0.0, 1.0)).powf(d[0]);
+        let len = (s * s + (1.0 - s) * (1.0 - s)).sqrt();
+        // the normal: `a` along the edge normal, `z` towards or away from the viewer
+        let (a, z) = (s / len, -(1.0 - s) / len);
+        let far = |v: f32| v.clamp(-2.0 * reach, 2.0 * reach);
+        let bend = |index: f32| {
+            let eta = 1.0003 / index;
+            let k = 1.0 - eta * eta * (1.0 - z * z);
+            if k < 0.0 {
+                return 0.0;
+            }
+            let along = -(eta * z + k.sqrt());
+            far(along * a / (eta + along * z).abs().max(0.001) * reach)
+        };
+        let view = (-z).clamp(0.0, 1.0);
+        let (rx, rz) = (-2.0 * z * a, 1.0 - 2.0 * z * z);
+        let hl = (rx * rx + (rz - 1.0) * (rz - 1.0)).sqrt().max(0.0001);
+        let (nl, nh) = (a * rx + z * rz, a * rx / hl + z * (rz - 1.0) / hl);
+        let ggx = if nl <= 0.0 {
+            0.0
+        } else {
+            let (alpha, k) = (0.25f32, 0.25f32);
+            let spread = alpha / (std::f32::consts::PI * (nh * nh * (alpha - 1.0) + 1.0).powi(2));
+            nl * spread / ((nl * (1.0 - k) + k) * (view * (1.0 - k) + k)) * (std::f32::consts::PI * 0.0625)
+        };
+        let swell_at = (bezel * 0.22).max(3.0 * px);
+        let near = depth < 40.0 * px;
+        let gone = {
+            let t = ((depth - bezel) / (bezel * 1.2)).clamp(0.0, 1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        };
+        DropRay {
+            s,
+            at: [bend(1.5 - ab), bend(1.5 - 0.9 * ab), bend(1.5 + 0.5 * ab), far(rx / rz.abs().max(0.001) * reach)],
+            fres: 0.04 + 0.96 * (1.0 - view).powi(5),
+            ggx,
+            line: if near { (-(depth - d[8] * px).abs() / px).exp() } else { 0.0 },
+            swell: if near { (-((depth - swell_at) / (swell_at * 0.8)).powi(2)).exp() } else { 0.0 },
+            dark: (-depth / (d[9] * px)).exp() * d[12] * d[11] + (-depth / (d[10] * px).min((bezel * 0.6).max(3.0 * px))).exp() * d[13] * gone,
+        }
+    }
 }
 
 impl Default for GlassLook {
     fn default() -> GlassLook {
-        GlassLook { look: [5.0, 26.0, 24.0, 0.04, 0.85, 1.0, 1.22], tint: [1.0, 1.0, 1.0, 0.12], border: [0.0; 4], dark: false }
+        GlassLook { look: [5.0, 26.0, 24.0, 0.04, 0.85, 1.0, 1.22], tint: [1.0, 1.0, 1.0, 0.12], border: [0.0; 4], dark: false, drop: Some(DROP) }
     }
 }
+
+/// The glass of menus: a frosted sheet rather than a drop. Made from the theme's glass: blurred far more and tinted
+/// nearly solid (it carries text over anything), bent only a little in a narrow band, a thin lit edge and hardly any
+/// dark one.
+pub fn menu_look(g: GlassLook, dark: bool) -> GlassLook {
+    let [blur, refraction, bezel, _, rim, sharp, saturation] = g.look;
+    let tint = if dark { [0.105, 0.105, 0.12, 0.74] } else { [0.975, 0.98, 0.99, 0.70] };
+    let drop = g.drop.map(|d| [4.0, 0.22, 0.01, 0.35, d[4], d[5], 0.6, 0.55, 1.0, 1.0, 9.0, 0.0, 0.0, 0.07, 2.0]);
+    GlassLook { look: [(blur * 3.0).max(16.0), (refraction * 0.55).min(16.0), bezel.min(14.0), 0.012, rim.max(0.6), sharp, saturation.max(1.0) * 1.25], tint, border: g.border, dark, drop }
+}
+
+thread_local! {
+    /// finished glass, by everything that went into it: a menu whose highlight moves, or a panel painted again over an
+    /// unchanged backdrop, is copied instead of worked out anew
+    static MADE: std::cell::RefCell<Vec<(u64, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+const KEPT: usize = 8;
+const KEPT_PIXELS: usize = 600_000;
 
 thread_local! {
     static GLASS_LOOK: std::cell::Cell<GlassLook> = std::cell::Cell::new(GlassLook::default());
@@ -433,9 +516,19 @@ impl<'a> Canvas<'a> {
     ///
     /// The blur reads a copy 2-4x smaller than the backdrop (a blur hides the loss); the lens, the dispersion and the
     /// rim run only in the band along the edge, the interior is one filtered read and one blend per pixel.
+    /// `glass_round_rect` with the look of menus (`menu_look`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn menu_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, dark: bool, strength: f32, scale: f32) {
+        let usual = glass_look();
+        set_glass_look(menu_look(usual, dark));
+        self.glass_round_rect(x, y, w, h, r, dark, strength, scale);
+        set_glass_look(usual);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn glass_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, dark: bool, strength: f32, scale: f32) {
         let g = glass_look();
+        let h_px = h;
         let fade = strength.clamp(0.0, 1.0);
         if fade <= 0.0 || w < 1.0 || h < 1.0 {
             return;
@@ -461,10 +554,40 @@ impl<'a> Canvas<'a> {
         let rim_s = g.look[4];
         let sat = if g.look[6] <= 0.0 { 1.15 } else { g.look[6] };
         // the backdrop the glass reads: the panel plus what the lens and the blur reach, clamped to the canvas
-        let m = (refr * (1.0 + disp_k) + 2.0 * br + 4.0).ceil() as i32;
+        let m = (if g.drop.is_some() { refr * 1.8 } else { refr * (1.0 + disp_k) } + 2.0 * br + 4.0).ceil() as i32;
         let (rx0, ry0) = ((x.floor() as i32 - m).max(0), (y.floor() as i32 - m).max(0));
         let (rx1, ry1) = (((x + w).ceil() as i32 + m).min(self.w as i32), ((y + h).ceil() as i32 + m).min(self.h as i32));
         let (rw, rh) = ((rx1 - rx0).max(1) as usize, (ry1 - ry0).max(1) as usize);
+        let across = (bx1 - bx0) as usize * 4;
+        let key = ((bx1 - bx0) as usize * (by1 - by0) as usize <= KEPT_PIXELS).then(|| {
+            use std::hash::Hasher;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for yy in ry0 as usize..ry0 as usize + rh {
+                let o = (yy * self.w + rx0 as usize) * 4;
+                h.write(&self.data[o..o + rw * 4]);
+            }
+            for v in [x, y, w, h_px, r, ex, strength, scale].iter().chain(&g.look).chain(&g.tint).chain(g.drop.iter().flatten()) {
+                h.write_u32(v.to_bits());
+            }
+            for v in [bx0, by0, bx1, by1, dark as i32, g.dark as i32, g.drop.is_some() as i32] {
+                h.write_i32(v);
+            }
+            h.finish()
+        });
+        if let Some(key) = key {
+            let found = MADE.with(|m| {
+                let m = m.borrow();
+                let Some((_, px)) = m.iter().find(|e| e.0 == key) else { return false };
+                for (row, yy) in (by0 as usize..by1 as usize).enumerate() {
+                    let o = (yy * self.w + bx0 as usize) * 4;
+                    self.data[o..o + across].copy_from_slice(&px[row * across..(row + 1) * across]);
+                }
+                true
+            });
+            if found {
+                return;
+            }
+        }
         // full resolution copy, premultiplied R,G,B,A in 0..1 (the canvas is B,G,R,A)
         let mut sharp = vec![[0f32; 4]; rw * rh];
         for yy in 0..rh {
@@ -545,7 +668,8 @@ impl<'a> Canvas<'a> {
         };
         let (data, stride) = (&mut *self.data, self.w);
         // deeper than this nothing but the blur, the colour and the tint is left (the rim is far below one 8-bit step)
-        let deep = bezel.max(18.0 * sc);
+        let deep = if g.drop.is_some() { (bezel * 2.2).max(18.0 * sc) } else { bezel.max(18.0 * sc) };
+        let rays: Vec<DropRay> = g.drop.map_or_else(Vec::new, |d| (0..=(deep * 2.0).ceil() as usize + 1).map(|i| DropRay::at(i as f32 * 0.5, bezel.max(1.0), refr * 0.9, (disp_k * 2.0).clamp(0.0, 0.25), &d, sc)).collect());
         for py in by0..by1 {
             let fy = py as f32 + 0.5;
             for px in bx0..bx1 {
@@ -578,15 +702,39 @@ impl<'a> Canvas<'a> {
                     } else {
                         ny = dy.signum();
                     }
-                    let t = depth / bezel.max(1.0);
-                    let k = 1.0 - t.clamp(0.0, 1.0);
-                    let k2 = if t < 1.0 { k * k } else { 0.0 };
-                    let (ox, oy) = (-nx * k2 * refr, -ny * k2 * refr);
-                    let unblur = 0.8 * k2;
-                    col = read(fx + ox, fy + oy, unblur);
-                    if k2 > 0.0001 && disp_k >= 0.001 {
-                        col[0] = read(fx + ox * (1.0 + disp_k), fy + oy * (1.0 + disp_k), unblur)[0];
-                        col[2] = read(fx + ox * (1.0 - disp_k), fy + oy * (1.0 - disp_k), unblur)[2];
+                    if let Some(d) = &g.drop {
+                        let ray = &rays[((depth.max(0.0) * 2.0 + 0.5) as usize).min(rays.len() - 1)];
+                        if ray.s < 0.002 {
+                            col = blurred(fx, fy);
+                        } else {
+                            let unblur = d[3] * ray.s.sqrt();
+                            let bent = |o: f32| read(fx + nx * o, fy + ny * o, unblur);
+                            col = bent(ray.at[1]);
+                            if disp_k >= 0.001 {
+                                col[0] = bent(ray.at[0])[0];
+                                col[2] = bent(ray.at[2])[2];
+                            }
+                            let seen = (ray.fres * d[1]).clamp(0.0, 1.0);
+                            if seen > 0.003 {
+                                let r = blurred(fx + nx * ray.at[3], fy + ny * ray.at[3]);
+                                for k in 0..3 {
+                                    let lit = r[k] * ray.ggx;
+                                    let mirrored = if d[11] > 0.5 { lit } else { lit.max(col[k]) };
+                                    col[k] += (mirrored - col[k]) * seen;
+                                }
+                            }
+                        }
+                    } else {
+                        let t = depth / bezel.max(1.0);
+                        let k = 1.0 - t.clamp(0.0, 1.0);
+                        let k2 = if t < 1.0 { k * k } else { 0.0 };
+                        let (ox, oy) = (-nx * k2 * refr, -ny * k2 * refr);
+                        let unblur = 0.8 * k2;
+                        col = read(fx + ox, fy + oy, unblur);
+                        if k2 > 0.0001 && disp_k >= 0.001 {
+                            col[0] = read(fx + ox * (1.0 + disp_k), fy + oy * (1.0 + disp_k), unblur)[0];
+                            col[2] = read(fx + ox * (1.0 - disp_k), fy + oy * (1.0 - disp_k), unblur)[2];
+                        }
                     }
                 }
                 // saturation and tint, in premultiplied colour: the tint is opaque, so it also fills in the alpha
@@ -598,10 +746,32 @@ impl<'a> Canvas<'a> {
                 let ta = (tint[3] * strength.max(1.0)).min(0.92);
                 let a = a0 * (1.0 - ta) + ta;
                 for k in 0..3 {
-                    col[k] = col[k] * (1.0 - ta) + tint[k] * ta + 0.015 * a;
+                    col[k] = col[k] * (1.0 - ta) + tint[k] * ta + g.drop.map_or(0.015, |d| d[2]) * a;
                 }
                 col[3] = a;
-                if depth < deep {
+                if let (Some(d), true) = (&g.drop, depth < deep) {
+                    let ray = &rays[((depth.max(0.0) * 2.0 + 0.5) as usize).min(rays.len() - 1)];
+                    if ray.line > 0.0 || ray.swell > 0.0 {
+                        let nd = nx * d[4] + ny * d[5];
+                        let top = nd.max(0.0).powf(2.2);
+                        let bottom = (-nd).max(0.0).powi(3) * d[6];
+                        let l = if col[3] > 0.0 { (col[0] * 0.299 + col[1] * 0.587 + col[2] * 0.114) / col[3] } else { 0.0 };
+                        let rim_k = (1.0 + (0.45 - 1.0) * smooth(0.45, 0.9, l)) * rim_s;
+                        let add = rim_k * (ray.line * (0.10 + 0.70 * (top + bottom)) + ray.swell * (0.55 + 0.45 * top + 0.35 * bottom) * 0.12 * d[7]);
+                        col[3] = (col[3] + add).min(1.0);
+                        for k in 0..3 {
+                            col[k] += add;
+                        }
+                    }
+                    if nx != 0.0 {
+                        let keep = 1.0 - (ray.dark * nx.abs().powf(d[14])).clamp(0.0, 1.0);
+                        // darkened glass, and solid where it is dark even over nothing
+                        col[3] = col[3] + (1.0 - col[3]) * (1.0 - keep) * 0.6;
+                        for k in 0..3 {
+                            col[k] *= keep;
+                        }
+                    }
+                } else if depth < deep {
                     let dl = depth / sc;
                     if dl < 40.0 {
                         let nd = nx * light[0] + ny * light[1];
@@ -636,6 +806,21 @@ impl<'a> Canvas<'a> {
                     data[i + k] = (data[i + k] as f32 * icov + new[k] * 255.0 * cov + 0.5) as u8;
                 }
             }
+        }
+
+        if let Some(key) = key {
+            let mut px = Vec::with_capacity(across * (by1 - by0) as usize);
+            for yy in by0 as usize..by1 as usize {
+                let o = (yy * self.w + bx0 as usize) * 4;
+                px.extend_from_slice(&self.data[o..o + across]);
+            }
+            MADE.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= KEPT {
+                    m.remove(0);
+                }
+                m.push((key, px));
+            });
         }
     }
 

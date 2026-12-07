@@ -47,6 +47,11 @@ pub trait Draw {
     /// A panel of glass for what floats over content (a control pill, a tooltip). A painter that can read what is
     /// behind it blurs and bends that; the default is a flat translucent plate: the tint, a faint rim and a bright edge
     /// along the top.
+    /// A menu's sheet of frosted glass. False when this painter or the theme has none: the menu then paints its own.
+    fn menu_glass(&mut self, _r: [f32; 4], _radius: f32, _strength: f32, _dark: bool) -> bool {
+        false
+    }
+
     fn glass(&mut self, r: [f32; 4], radius: f32, strength: f32, dark: bool) {
         let base = if dark { [0.11, 0.11, 0.11] } else { [0.97, 0.98, 1.0] };
         self.fill([r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0], radius + 1.0, [1.0; 3], 0.10 * strength);

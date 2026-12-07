@@ -186,16 +186,17 @@ pub fn controls(ui: &mut Ui<'_>, host: &mut Host, x0: f32, x1: f32, cy: f32, alp
         let key = ui.id() * 64;
         let wash = ui.ease(key, if hov { 1.0 } else { 0.0 }, 22.0);
         let (mx, my) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        // the theme's window buttons; the traffic lights keep their own plain marks
+        let lights = themed.map_or(look.decor == Decor::Mac, |c| c.colors == ChromeColors::Traffic);
         let icon = match b {
-            Button::Close => "x",
-            Button::Minimize => "minus",
-            Button::Maximize => {
-                if host.maximized {
-                    "copy"
-                } else {
-                    "square"
-                }
-            }
+            Button::Close => if lights { "x" } else { "window-close" },
+            Button::Minimize => if lights { "minus" } else { "window-minimize" },
+            Button::Maximize => match (host.maximized, lights) {
+                (true, true) => "copy",
+                (true, false) => "window-restore",
+                (false, true) => "square",
+                (false, false) => "window-maximize",
+            },
         };
         if let Some(c) = &themed {
             let focused = host.activated;

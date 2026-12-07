@@ -34,6 +34,8 @@ pub mod appmenu;
 pub mod app;
 pub mod canvas;
 #[cfg(feature = "app")]
+pub mod dmabuf;
+#[cfg(feature = "app")]
 pub mod chrome;
 pub mod draw;
 pub mod form;
@@ -58,6 +60,7 @@ pub mod retro;
 pub mod soft;
 pub mod spring;
 pub mod style;
+pub mod sysicons;
 pub mod text;
 pub mod theme;
 pub mod ui;

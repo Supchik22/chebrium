@@ -171,6 +171,12 @@ impl Draw for SoftDraw<'_, '_> {
         self.gfx.text_width(text, size * self.scale, bold) / self.scale
     }
 
+    fn menu_glass(&mut self, r: [f32; 4], radius: f32, strength: f32, dark: bool) -> bool {
+        let r = self.rect(r);
+        self.canvas.menu_round_rect(r[0], r[1], r[2], r[3], radius * self.scale, dark, strength, self.scale);
+        true
+    }
+
     fn glass(&mut self, r: [f32; 4], radius: f32, strength: f32, dark: bool) {
         let r = self.rect(r);
         self.canvas.glass_round_rect(r[0], r[1], r[2], r[3], radius * self.scale, dark, strength, self.scale);

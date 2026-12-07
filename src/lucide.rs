@@ -1,7 +1,7 @@
 //! Lucide icons (https://lucide.dev, ISC licence): embedded SVGs, rasterised with resvg.
 //!
 //! Lucide strokes use `currentColor`, so an icon is tinted by substituting the colour before rasterising.
-//! To add an icon: drop its SVG into `assets/lucide/` and list it below (keep the atlas under 256 entries).
+//! To add an icon: drop its SVG into `assets/lucide/` and list it below (the atlas holds `ATLAS_COLS` x `ATLAS_ROWS` = 512 entries).
 
 use resvg::{tiny_skia, usvg};
 
@@ -10,6 +10,12 @@ pub const ICONS: &[(&str, &str)] = &[
     ("folder", include_str!("../assets/lucide/folder.svg")),
     ("captions", include_str!("../assets/lucide/captions.svg")),
     ("repeat", include_str!("../assets/lucide/repeat.svg")),
+    ("shuffle", include_str!("../assets/lucide/shuffle.svg")),
+    ("repeat-1", include_str!("../assets/lucide/repeat-1.svg")),
+    ("disc-3", include_str!("../assets/lucide/disc-3.svg")),
+    ("list-music", include_str!("../assets/lucide/list-music.svg")),
+    ("mic-vocal", include_str!("../assets/lucide/mic-vocal.svg")),
+    ("library", include_str!("../assets/lucide/library.svg")),
     ("gauge", include_str!("../assets/lucide/gauge.svg")),
     ("move", include_str!("../assets/lucide/move.svg")),
     ("panel-top", include_str!("../assets/lucide/panel-top.svg")),
@@ -30,6 +36,8 @@ pub const ICONS: &[(&str, &str)] = &[
     ("battery-medium", include_str!("../assets/lucide/battery-medium.svg")),
     ("battery-low", include_str!("../assets/lucide/battery-low.svg")),
     ("battery-charging", include_str!("../assets/lucide/battery-charging.svg")),
+    // not Lucide: a battery with a USB-C port in it (charging from a power-limited Type-C adapter)
+    ("battery-usb-c", include_str!("../assets/lucide/battery-usb-c.svg")),
     ("volume-1", include_str!("../assets/lucide/volume-1.svg")),
     ("volume-x", include_str!("../assets/lucide/volume-x.svg")),
     ("sliders-horizontal", include_str!("../assets/lucide/sliders-horizontal.svg")),
@@ -127,6 +135,7 @@ pub const ICONS: &[(&str, &str)] = &[
     ("pin", include_str!("../assets/lucide/pin.svg")),
     ("shield", include_str!("../assets/lucide/shield.svg")),
     ("shield-check", include_str!("../assets/lucide/shield-check.svg")),
+    ("shield-off", include_str!("../assets/lucide/shield-off.svg")),
     ("keyboard", include_str!("../assets/lucide/keyboard.svg")),
     ("server", include_str!("../assets/lucide/server.svg")),
     ("hard-drive", include_str!("../assets/lucide/hard-drive.svg")),
@@ -263,11 +272,17 @@ pub const ICONS: &[(&str, &str)] = &[
     ("highlighter", include_str!("../assets/lucide/highlighter.svg")),
     ("stamp", include_str!("../assets/lucide/stamp.svg")),
     ("swatch-book", include_str!("../assets/lucide/swatch-book.svg")),
+    // the buttons of a window: drawn as the theme draws them
+    ("window-close", include_str!("../assets/lucide/window-close.svg")),
+    ("window-minimize", include_str!("../assets/lucide/window-minimize.svg")),
+    ("window-maximize", include_str!("../assets/lucide/window-maximize.svg")),
+    ("window-restore", include_str!("../assets/lucide/window-restore.svg")),
 ];
 
-/// Atlas layout used by the shader: `ATLAS_COLS` x `ATLAS_COLS` cells of `CELL` px, with `MIPS` mip levels.
-/// (A 257th icon does not fit: more need a bigger grid here and the same in `src/glass.wgsl`, kind of the glyphs.)
+/// Atlas layout used by the shader: `ATLAS_COLS` x `ATLAS_ROWS` cells of `CELL` px, with `MIPS` mip levels.
+/// (A 513th icon does not fit: more need a bigger grid here and the same in `src/glass.wgsl`, kind 5 of the glyphs.)
 pub const ATLAS_COLS: u32 = 16;
+pub const ATLAS_ROWS: u32 = 32;
 pub const CELL: u32 = 64;
 pub const MIPS: u32 = 4;
 
@@ -282,6 +297,9 @@ fn svg_source(name: &str) -> &'static str {
 
 /// Rasterise to a `px` x `px` premultiplied RGBA8 bitmap tinted with `color`.
 pub fn rasterize(name: &str, px: u32, color: [u8; 3]) -> Vec<u8> {
+    if let Some(theirs) = crate::sysicons::picture(name).and_then(|t| shape(&t, px, color)) {
+        return theirs;
+    }
     let hex = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
     let svg = svg_source(name).replace("currentColor", &hex);
     let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("valid lucide svg");
@@ -291,6 +309,25 @@ pub fn rasterize(name: &str, px: u32, color: [u8; 3]) -> Vec<u8> {
     pixmap.take()
 }
 
+/// A theme's picture as a shape in `color`, with about the room around it that Lucide icons have. None when nothing of
+/// it shows.
+fn shape(tree: &usvg::Tree, px: u32, color: [u8; 3]) -> Option<Vec<u8>> {
+    let mut pixmap = tiny_skia::Pixmap::new(px.max(1), px.max(1))?;
+    let size = tree.size();
+    let scale = px as f32 / size.width().max(size.height()).max(1.0);
+    let at = |side: f32| (px as f32 - side * scale) / 2.0;
+    resvg::render(tree, tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, at(size.width()), at(size.height())), &mut pixmap.as_mut());
+    let mut out = pixmap.take();
+    let mut shows = false;
+    for p in out.chunks_exact_mut(4) {
+        shows |= p[3] != 0;
+        for i in 0..3 {
+            p[i] = ((color[i] as u32 * p[3] as u32 + 127) / 255) as u8;
+        }
+    }
+    shows.then_some(out)
+}
+
 /// All icons as white-on-transparent in one atlas; every mip level is rasterised at its own size
 /// (not downsampled) so thin strokes stay crisp when drawn small. Returns the mips concatenated.
 pub fn build_atlas() -> Vec<u8> {
@@ -298,7 +335,7 @@ pub fn build_atlas() -> Vec<u8> {
     for mip in 0..MIPS {
         let cell = CELL >> mip;
         let side = (ATLAS_COLS * cell) as usize;
-        let mut level = vec![0u8; side * side * 4];
+        let mut level = vec![0u8; side * (ATLAS_ROWS * cell) as usize * 4];
         for (i, (name, _)) in ICONS.iter().enumerate() {
             let bitmap = rasterize(name, cell, [255, 255, 255]);
             let (cx, cy) = ((i as u32 % ATLAS_COLS) * cell, (i as u32 / ATLAS_COLS) * cell);
@@ -319,7 +356,7 @@ mod tests {
 
     #[test]
     fn every_icon_parses_and_fits_the_atlas() {
-        assert!(ICONS.len() <= (ATLAS_COLS * ATLAS_COLS) as usize, "{} icons do not fit", ICONS.len());
+        assert!(ICONS.len() <= (ATLAS_COLS * ATLAS_ROWS) as usize, "{} icons do not fit", ICONS.len());
         for (name, _) in ICONS {
             let bmp = rasterize(name, 16, [255, 255, 255]);
             assert!(bmp.iter().any(|b| *b != 0), "{name} is empty");

@@ -156,6 +156,19 @@ pub struct Mask {
     pub data: Vec<u8>,
 }
 
+/// A light on the face of the person in front of the camera, as a studio's soft key light would give: the shadows and
+/// middle tones of the face are lifted (what is already bright stays), a little warmer, and the room behind the person
+/// (what the mask does not cover) is dimmed so the face stands out. The program finds the face; the card lights it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    /// the face: its centre and its half width and half height, in parts of the frame (0 .. 1, before any mirroring)
+    pub face: [f32; 4],
+    /// how strongly the face is lit (0 .. 1)
+    pub strength: f32,
+    /// how much darker what is behind the person gets (0 .. 1)
+    pub dim: f32,
+}
+
 /// A live frame on the card, under the window's controls (see `Host::live`). Like `PictureLayer`, but the source is a
 /// [`Frame`] whose texture is updated in place.
 #[derive(Clone, Debug)]
@@ -179,6 +192,8 @@ pub struct LiveLayer {
     pub fsr_stops: f32,
     /// blur everything the mask does not cover, by this many texels of the frame
     pub blur: Option<(Arc<Mask>, f32)>,
+    /// a light on the face; the mask (the person) is the same kind the blur takes
+    pub light: Option<(Arc<Mask>, Light)>,
 }
 
 impl LiveLayer {
@@ -186,7 +201,7 @@ impl LiveLayer {
     /// the window shows `ground`.
     pub fn fitted(frame: Arc<Frame>, area: [f32; 4], ground: [f32; 3]) -> LiveLayer {
         let dest = fit(frame.w as f32, frame.h as f32, area);
-        LiveLayer { src: [0.0, 0.0, frame.w as f32, frame.h as f32], frame, dest, alpha: 1.0, ground, mirror: false, grade: None, fsr: false, fsr_stops: 0.2, blur: None }
+        LiveLayer { src: [0.0, 0.0, frame.w as f32, frame.h as f32], frame, dest, alpha: 1.0, ground, mirror: false, grade: None, fsr: false, fsr_stops: 0.2, blur: None, light: None }
     }
 
     /// The same layer drawn with a correction.
@@ -204,6 +219,12 @@ impl LiveLayer {
     /// The FSR sharpen held back by `stops` (0 .. 2; see `fsr_stops`).
     pub fn fsr_sharpness(mut self, stops: f32) -> LiveLayer {
         self.fsr_stops = stops.clamp(0.0, 2.0);
+        self
+    }
+
+    /// The same layer with a light on the face of the person the mask covers (nothing without a mask or a light).
+    pub fn studio_light(mut self, mask: Option<Arc<Mask>>, light: Option<Light>) -> LiveLayer {
+        self.light = mask.zip(light).filter(|(_, l)| l.strength > 0.01 || l.dim > 0.01);
         self
     }
 

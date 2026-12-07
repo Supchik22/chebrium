@@ -27,6 +27,7 @@ use crate::record::{Cmd, Frame, GlassRect, Recorder};
 use crate::soft::Gfx;
 use crate::style::Style;
 use crate::theme::Appearance;
+use crate::dmabuf::{Foreign, ForeignLayer, News, Surfaces};
 use crate::ui::{State, Ui};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -36,7 +37,8 @@ use smithay_client_toolkit::{
         data_source::{CopyPasteSource, DataSourceHandler},
         DataDeviceManagerState, WritePipe,
     },
-    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    dmabuf::{DmabufFeedback, DmabufHandler, DmabufState},
     output::{OutputHandler, OutputState},
     reexports::calloop::{EventLoop, LoopHandle},
     reexports::calloop_wayland_source::WaylandSource,
@@ -60,6 +62,7 @@ use smithay_client_toolkit::{
     },
 };
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1};
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -67,7 +70,7 @@ use std::time::Duration;
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{
-        wl_compositor::WlCompositor, wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_keyboard, wl_output, wl_pointer, wl_region::WlRegion, wl_seat, wl_shm, wl_subcompositor::WlSubcompositor,
+        wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_keyboard, wl_output, wl_pointer, wl_region::WlRegion, wl_seat, wl_shm, wl_subcompositor::WlSubcompositor,
         wl_subsurface::WlSubsurface, wl_surface,
     },
     Connection, QueueHandle,
@@ -285,6 +288,13 @@ pub struct Host {
     /// the runtime can show a `layer` (set by the runtime; false when there is no graphics card to do it, so the program
     /// draws the picture itself)
     pub gpu_layer: bool,
+    /// A picture another process drew, to be shown under the window without a copy (see [`crate::dmabuf`]; set it every
+    /// frame, only when `dmabuf` is true). The window's background is then the program's to paint, around it.
+    pub foreign: Option<Foreign>,
+    /// the runtime can show a `foreign` picture (set by the runtime, once the compositor said what it takes)
+    pub dmabuf: bool,
+    /// the (DRM fourcc, modifier) pairs the compositor takes (set with `dmabuf`)
+    pub dmabuf_formats: std::sync::Arc<Vec<(u32, u64)>>,
 }
 
 /// An edge or corner of the window.
@@ -350,6 +360,9 @@ pub trait App {
         false
     }
 
+    /// A key let go, for a program that passes the keyboard on (a browser, a game).
+    fn raw_key_release(&mut self, _event: &KeyEvent, _mods: &Modifiers) {}
+
     /// A pointer event, raw (all buttons, motion, both wheels). Return true when the program used it.
     fn raw_pointer(&mut self, _event: &PointerEvt, _mods: &Modifiers, _host: &mut Host) -> bool {
         false
@@ -369,6 +382,12 @@ pub trait App {
 
     /// An entry of `menus` was chosen in the menu bar.
     fn menu_action(&mut self, _id: u32, _host: &mut Host) {}
+
+    /// The compositor is done with a buffer given as `Host::foreign` (by `DmaBuf::id`): it may be drawn into again.
+    fn foreign_released(&mut self, _id: u64) {}
+
+    /// A buffer given as `Host::foreign` cannot be shown here: the program draws the picture another way.
+    fn foreign_failed(&mut self, _id: u64) {}
 
     /// Called before every frame: the place to read what other threads sent.
     fn tick(&mut self, _host: &mut Host) {}
@@ -500,6 +519,8 @@ struct Runtime<A: App> {
     viewporter: Option<WpViewporter>,
     /// the surface under the window that carries `Host::layer`
     under: Option<Under>,
+    /// the surface under the window that carries `Host::foreign`
+    foreign: ForeignLayer,
 }
 
 /// A shared-memory buffer the window showed before, kept to be drawn into again once the compositor lets go of it.
@@ -817,6 +838,50 @@ impl<A: App + 'static> Runtime<A> {
         false
     }
 
+    /// Show the program's foreign picture. True when the window must paint no background of its own.
+    fn place_foreign(&mut self, wanted: Option<Foreign>) -> bool {
+        if wanted.is_some() && self.foreign.surfaces.is_none() {
+            let Some(sub) = self.subcompositor.as_ref() else { return false };
+            let parent = self.window.wl_surface();
+            let surface = self.wl_compositor.create_surface(&self.qh, ());
+            let subsurface = sub.get_subsurface(&surface, parent, &self.qh, ());
+            subsurface.set_desync();
+            subsurface.place_below(parent);
+            // the controls above take the pointer: the picture takes none
+            let none = self.wl_compositor.create_region(&self.qh, ());
+            surface.set_input_region(Some(&none));
+            none.destroy();
+            let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&surface, &self.qh, ()));
+            self.foreign.surfaces = Some(Surfaces { surface, subsurface, viewport });
+            self.window.commit();
+        }
+        let active = wanted.is_some();
+        let news = self.foreign.show(wanted, self.frac.is_some(), self.scale, &self.qh);
+        self.tell_foreign(news);
+        active
+    }
+
+    fn dmabuf_known(&mut self) {
+        self.host.dmabuf = self.subcompositor.is_some() && !self.foreign.formats.is_empty();
+        self.host.dmabuf_formats = std::sync::Arc::new(self.foreign.formats.clone());
+        self.schedule();
+    }
+
+    fn tell_foreign(&mut self, news: News) {
+        if news.commit_window {
+            self.window.commit();
+        }
+        for id in news.released {
+            self.app.foreign_released(id);
+        }
+        if !news.failed.is_empty() {
+            for id in news.failed {
+                self.app.foreign_failed(id);
+            }
+            self.schedule();
+        }
+    }
+
     fn draw(&mut self) {
         self.dirty = false;
         let s = self.scale;
@@ -845,7 +910,7 @@ impl<A: App + 'static> Runtime<A> {
         crate::canvas::set_corner_smoothing(self.host.appearance.corners);
         {
             let l = &self.host.appearance;
-            crate::canvas::set_glass_look(crate::canvas::GlassLook { look: l.glass_look, tint: l.glass_tint, border: l.glass_border, dark: l.dark });
+            crate::canvas::set_glass_look(crate::canvas::GlassLook { look: l.glass_look, tint: l.glass_tint, border: l.glass_border, dark: l.dark, drop: l.glass_drop });
         }
         let (bg, mut bg_a) = self.app.background(&self.host.appearance);
         let t_build = std::time::Instant::now();
@@ -883,10 +948,14 @@ impl<A: App + 'static> Runtime<A> {
         let glass: Vec<GlassRect> = cmds
             .iter()
             .filter_map(|c| match c {
-                Cmd::Glass { r, radius, strength, dark } if over(r) => {
+                Cmd::Glass { r, radius, strength, dark, menu } if over(r) => {
                     // the theme's tint is for the theme's own light or dark; the other one is the liquid default
                     let tint = if *dark == look.dark { look.glass_tint } else if *dark { [0.08, 0.08, 0.09, 0.55] } else { [1.0, 1.0, 1.0, 0.12] };
-                    Some(GlassRect { r: *r, radius: *radius, strength: *strength, dark: *dark, look: look.glass_look, tint, border: look.glass_border })
+                    let mut g = crate::canvas::GlassLook { look: look.glass_look, tint, border: look.glass_border, dark: *dark, drop: look.glass_drop };
+                    if *menu {
+                        g = crate::canvas::menu_look(g, *dark);
+                    }
+                    Some(GlassRect { r: *r, radius: *radius, strength: *strength, dark: *dark, look: g.look, tint: g.tint, border: g.border, drop: g.drop })
                 }
                 _ => None,
             })
@@ -904,6 +973,10 @@ impl<A: App + 'static> Runtime<A> {
         } else if wanted {
             // the card cannot do it: draw the frame again, the program puts the picture in itself now
             return self.draw();
+        }
+        let foreign = self.host.foreign.take();
+        if self.place_foreign(foreign) {
+            bg_a = 0.0;
         }
         self.window_ops();
         if let Some(m) = self.host.set_min_size.take() {
@@ -1267,7 +1340,10 @@ impl<A: App + 'static> KeyboardHandler for Runtime<A> {
         self.input_serial = serial;
         self.on_key(event);
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        self.app.raw_key_release(&event, &self.mods);
+        self.schedule();
+    }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
         self.mods = modifiers;
         self.state.mods = KeyMods { ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift };
@@ -1458,6 +1534,38 @@ impl<A: App + 'static> ProvidesRegistryState for Runtime<A> {
 }
 
 delegate_compositor!(@<A: App + 'static> Runtime<A>);
+delegate_dmabuf!(@<A: App + 'static> Runtime<A>);
+
+impl<A: App + 'static> DmabufHandler for Runtime<A> {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.foreign.state
+    }
+
+    fn dmabuf_feedback(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &ZwpLinuxDmabufFeedbackV1, feedback: DmabufFeedback) {
+        let table = feedback.format_table();
+        self.foreign.formats = feedback.tranches().iter().flat_map(|t| &t.formats).filter_map(|&i| table.get(i as usize)).map(|f| (f.format, f.modifier)).collect();
+        self.dmabuf_known();
+    }
+
+    fn created(&mut self, _: &Connection, _: &QueueHandle<Self>, params: &ZwpLinuxBufferParamsV1, buffer: WlBuffer) {
+        let (_, next) = self.foreign.made(params, Some(buffer));
+        if let Some(f) = next {
+            self.place_foreign(Some(f));
+        }
+    }
+
+    fn failed(&mut self, _: &Connection, _: &QueueHandle<Self>, params: &ZwpLinuxBufferParamsV1) {
+        if let (Some(id), _) = self.foreign.made(params, None) {
+            self.tell_foreign(News { failed: vec![id], ..News::default() });
+        }
+    }
+
+    fn released(&mut self, _: &Connection, _: &QueueHandle<Self>, buffer: &WlBuffer) {
+        if let Some(id) = self.foreign.released(buffer) {
+            self.app.foreign_released(id);
+        }
+    }
+}
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WpViewporter);
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WpViewport);
@@ -1589,6 +1697,12 @@ pub fn run<A: App + 'static>(config: Config, app: A) {
         subcompositor,
         viewporter: viewporter_global,
         under: None,
+        foreign: ForeignLayer::new(DmabufState::new(&globals, &qh)),
+    };
+    // what the compositor takes: said by itself before version 4, asked for from then on
+    let _feedback = match rt.foreign.state.version() {
+        Some(v) if v >= 4 => rt.foreign.state.get_default_feedback(&qh).ok(),
+        _ => None,
     };
     let (ping, source) = smithay_client_toolkit::reexports::calloop::ping::make_ping().expect("wake-up channel");
     loop_handle.insert_source(source, |_, _, rt: &mut Runtime<A>| rt.schedule()).expect("wake-up source");
@@ -1601,6 +1715,10 @@ pub fn run<A: App + 'static>(config: Config, app: A) {
     rt.app.start(Waker(ping));
     rt.look_watched = watch_look(&loop_handle);
     while !rt.host.quit {
+        if !rt.host.dmabuf && !rt.foreign.state.modifiers().is_empty() && rt.subcompositor.is_some() {
+            rt.foreign.formats = rt.foreign.state.modifiers().iter().map(|f| (f.format, f.modifier)).collect();
+            rt.dmabuf_known();
+        }
         // with the appearance file watched, an idle program sleeps until something happens; otherwise it looks at the
         // file four times a second
         let timeout = if rt.look_watched { None } else { Some(Duration::from_millis(250)) };

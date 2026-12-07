@@ -21,7 +21,7 @@ pub enum Cmd {
     PushClip { r: [f32; 4] },
     PopClip,
     /// glass reads the pixels around it, so it is repainted whenever anything under or near it is
-    Glass { r: [f32; 4], radius: f32, strength: f32, dark: bool },
+    Glass { r: [f32; 4], radius: f32, strength: f32, dark: bool, menu: bool },
     /// the glass is made by the graphics card, over its picture: only the shadow around it is painted here
     GlassShadow { r: [f32; 4], radius: f32, strength: f32 },
     /// a picture: the same one (by id) at the same place is the same command, so a still picture costs nothing to keep
@@ -39,6 +39,7 @@ pub struct GlassRect {
     pub look: [f32; 7],
     pub tint: [f32; 4],
     pub border: [f32; 4],
+    pub drop: Option<[f32; 15]>,
 }
 
 /// A painter that only remembers what it is asked to draw.
@@ -83,7 +84,16 @@ impl Draw for Recorder<'_> {
     }
 
     fn glass(&mut self, r: [f32; 4], radius: f32, strength: f32, dark: bool) {
-        self.cmds.push(Cmd::Glass { r, radius, strength, dark });
+        self.cmds.push(Cmd::Glass { r, radius, strength, dark, menu: false });
+    }
+
+    fn menu_glass(&mut self, r: [f32; 4], radius: f32, strength: f32, dark: bool) -> bool {
+        // (only the liquid style is glass; the other themes keep their own menus)
+        let liquid = crate::canvas::glass_look().drop.is_some();
+        if liquid {
+            self.cmds.push(Cmd::Glass { r, radius, strength, dark, menu: true });
+        }
+        liquid
     }
 
     fn push_clip(&mut self, r: [f32; 4]) {
@@ -149,7 +159,10 @@ fn paint(cmd: &Cmd, d: &mut SoftDraw) {
         Cmd::Glyph { cx, cy, size, icon, c, alpha } => d.glyph(*cx, *cy, *size, icon, *c, *alpha),
         Cmd::Text { x, y, text, size, bold, c, alpha, align } => d.text(*x, *y, text, *size, *bold, *c, *alpha, *align),
         Cmd::Picture { r, pic, src, alpha } => d.picture(*r, pic, *src, *alpha),
-        Cmd::Glass { r, radius, strength, dark } => d.glass(*r, *radius, *strength, *dark),
+        Cmd::Glass { r, radius, strength, dark, menu: false } => d.glass(*r, *radius, *strength, *dark),
+        Cmd::Glass { r, radius, strength, dark, menu: true } => {
+            d.menu_glass(*r, *radius, *strength, *dark);
+        }
         Cmd::GlassShadow { r, radius, strength } => d.glass_shadow(*r, *radius, *strength),
         Cmd::PushClip { r } => d.push_clip(*r),
         Cmd::PopClip => d.pop_clip(),

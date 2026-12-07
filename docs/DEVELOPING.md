@@ -63,12 +63,17 @@ Other threads: `app::channel()` / `Inbox`, `Waker::wake()` (keep the waker from 
 | `ui.measure(s, size, bold)` / `measure_raw` | width |
 | `ui.push_clip(r)` / `pop_clip()` | nest freely; for scroll areas |
 | `ui.picture(rect, &Arc<Pic>, src_rect, alpha)` | bitmap, bilinear + mips. `Pic::from_rgba(w,h,&straight_rgba)` |
-| `ui.glass(r, radius, strength)` | theme glass panel |
+| `ui.glass(r, radius, strength)` | theme glass panel (the shell's droplet in its liquid style: `drop.wgsl`, `canvas::DropRay`) |
 
 There is **no line / path / polygon primitive**. For vector overlays rasterise yourself with `resvg::tiny_skia`
 (`resvg` is a dependency of the desktop crate: `resvg::{tiny_skia, usvg}`) into a `Pixmap`, convert and upload as a
 `Pic` (cache it; rebuild only when something changed). `svgedit::rasterize(svg, px)` turns SVG text into an
 `RgbaImage` (fitted and centred, straight alpha).
+
+Font and icons are the desktop's (since 2026-12-05). Text: GTK's `gtk-font-name`, else fontconfig `system-ui`
+(`CHEBRIUM_FONT=<family>`, or `bundled` for Inter). Icons: a name listed in `sysicons.rs` is drawn with the icon
+theme's `-symbolic` picture (kdeglobals / GTK setting, `CHEBRIUM_ICON_THEME=<theme>`, or `lucide`), else Lucide.
+Both are read at start; tests always use the bundled ones.
 
 Icons: names live in `chebrium/src/lucide.rs` (`ICONS`, atlas max 256). Add one = drop the SVG into
 `chebrium/assets/lucide/` + list it; the full Lucide set is in `chebrium/assets/lucide-all/` to copy from.

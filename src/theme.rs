@@ -159,6 +159,9 @@ pub struct Appearance {
     pub glass_border: [f32; 4],
     /// how the theme's glass is made: blur, refraction and bezel (logical px), dispersion, rim light, rim sharpness, saturation
     pub glass_look: [f32; 7],
+    /// the droplet glass of the shell's liquid style (`None`: another style, or an older shell): the vectors of
+    /// `drop.wgsl`'s `DropP` in order, the last without its fourth number
+    pub glass_drop: Option<[f32; 15]>,
     /// "auto" or a language code
     pub language: String,
     /// how the controls look
@@ -176,7 +179,7 @@ pub struct Appearance {
 
 impl Default for Appearance {
     fn default() -> Appearance {
-        Appearance { dark: true, accent: [0.23, 0.55, 1.0], radius: 22.0, titlebar: 40.0, decor: Decor::Mac, opacity: 0.84, glass_tint: [0.73, 0.84, 0.92, 0.11], glass_border: [0.0, 0.0, 0.0, 0.05], glass_look: [5.0, 26.0, 24.0, 0.04, 0.85, 1.0, 1.22], language: "auto".into(), controls: crate::style::Controls::default(), menubar: false, foreign: false, corners: 0.0, chrome: None }
+        Appearance { dark: true, accent: [0.23, 0.55, 1.0], radius: 22.0, titlebar: 40.0, decor: Decor::Mac, opacity: 0.84, glass_tint: [0.73, 0.84, 0.92, 0.11], glass_border: [0.0, 0.0, 0.0, 0.05], glass_look: [5.0, 26.0, 24.0, 0.04, 0.85, 1.0, 1.22], glass_drop: Some(crate::canvas::DROP), language: "auto".into(), controls: crate::style::Controls::default(), menubar: false, foreign: false, corners: 0.0, chrome: None }
     }
 }
 
@@ -273,6 +276,10 @@ impl Appearance {
         }
         if let Some(v) = t.get("glass_look").and_then(floats::<7>) {
             a.glass_look = v;
+        }
+        // (a shell's file, with its glass but without this, means a style that is no droplet)
+        if t.get("glass_look").is_some() {
+            a.glass_drop = t.get("glass_drop").and_then(floats::<15>);
         }
         if let Some(v) = t.get("language").and_then(|v| v.as_str()) {
             a.language = v.to_string();

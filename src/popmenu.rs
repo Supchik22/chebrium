@@ -96,6 +96,13 @@ pub struct Held {
 }
 
 /// Make the rest of the frame deaf to the pointer (the menu is over it); give the result to [`PopMenu::draw`].
+impl Held {
+    /// Gives `ui` back what [`shield`] took from it.
+    pub fn restore(self, ui: &mut Ui<'_>) {
+        (ui.mouse, ui.click, ui.double, ui.scroll) = (self.mouse, self.click, self.double, self.scroll);
+    }
+}
+
 pub fn shield(ui: &mut Ui<'_>) -> Held {
     let held = Held { mouse: ui.mouse, click: ui.click, double: ui.double, scroll: ui.scroll };
     ui.mouse = [-1000.0; 2];
@@ -118,6 +125,8 @@ impl Glide {
 }
 
 pub struct PopMenu {
+    /// a solid sheet instead of glass, for a menu lying over what the window cannot blur (a surface under it)
+    pub solid: bool,
     /// where it was opened (the top-left corner, moved in when it would leave the window)
     pub at: [f32; 2],
     pub items: Vec<Item>,
@@ -142,7 +151,7 @@ impl PopMenu {
     pub fn new(at: [f32; 2], items: Vec<Item>) -> PopMenu {
         let mut pop = Spring::new(0.0, 1100.0, 0.85);
         pop.target = 1.0;
-        PopMenu { at, items, open: Vec::new(), cursor: None, strip: 0, pop, sub_pop: Spring::new(1.0, 1500.0, 0.8), glides: Vec::new(), rects: Vec::new(), keyed: None, fresh: true }
+        PopMenu { solid: false, at, items, open: Vec::new(), cursor: None, strip: 0, pop, sub_pop: Spring::new(1.0, 1500.0, 0.8), glides: Vec::new(), rects: Vec::new(), keyed: None, fresh: true }
     }
 
     /// Something in it still moves: ask for another frame.
@@ -334,8 +343,11 @@ impl PopMenu {
             let g = 2.0 + i as f32 * 3.0;
             ui.fill([card[0] - g, card[1] - g + 3.0, card[2] + 2.0 * g, card[3] + 2.0 * g], RADIUS + g, [0.0; 3], a * fade * if dark { 2.0 } else { 1.0 });
         }
-        ui.fill([card[0] - 1.0, card[1] - 1.0, card[2] + 2.0, card[3] + 2.0], RADIUS + 1.0, ink, (if dark { 0.16 } else { 0.10 }) * fade);
-        ui.fill(card, RADIUS, card_bg, 0.98 * fade);
+        // frosted glass in the liquid style, else (or over a picture this window cannot read) a solid sheet
+        if self.solid || !ui.menu_glass(card, RADIUS, fade) {
+            ui.fill([card[0] - 1.0, card[1] - 1.0, card[2] + 2.0, card[3] + 2.0], RADIUS + 1.0, ink, (if dark { 0.16 } else { 0.10 }) * fade);
+            ui.fill(card, RADIUS, card_bg, 0.98 * fade);
+        }
         if fade < 0.05 {
             return None;
         }
