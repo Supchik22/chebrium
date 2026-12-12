@@ -1,7 +1,7 @@
 # Developing a Chebrium app: working reference
 
 A cheat sheet for writing and testing programs on `chebrium` (the README says *why*, this says *how*). Everything here
-was read from the sources (`chebrium/src/*.rs`) and from the biggest app, `src/bin/memrium_icons/main.rs`. For the
+was read from the sources (`chebrium/src/*.rs`) and from the biggest app, `apps/icons/src/main.rs`. For the
 look of a window see the skill `.claude/skills/chebrium-app-design`.
 
 ## 1. Mental model
@@ -89,7 +89,7 @@ Check with `grep '"name"' chebrium/src/lucide.rs`.
 
 `Form::new(x, y, content_width, pitch)` stacks rows: `slider(ui,label,&mut v,lo,hi,unit)`, `toggle`, `pick(ui,label,
 &mut v,&[(value,"name")])`, `stepper`, `text`, `note`, `skip(dy)`; fields `x y cw`. The composer also has local
-helpers (`swatch`, `pick`, `percent`, `section_icon`, `reset_link`) in `src/bin/memrium_icons/main.rs`; `fit` is `chebrium::widgets::fit`.
+helpers (`swatch`, `pick`, `percent`, `section_icon`, `reset_link`) in `apps/icons/src/main.rs`; `fit` is `chebrium::widgets::fit`.
 
 `ui.slider_bare(r, &mut v, min, max) -> dragging` is the slider without the number after it (true while held, so act
 on the release). For a widget of your own: `ui.grab(key, hot) -> held` claims the pointer for a drag (key with high
@@ -136,6 +136,33 @@ Use these instead of drawing your own; they keep the programs alike.
 - `widgets::fit(ui, text, size, bold, max_w)` / `fit_start(..)`: text cut with an ellipsis at the end / start.
 - `widgets::facts_panel(ui, x, y, w, &[("Name", value)])`: glass card of name/value lines (photo or film details).
 
+### Before you write a UI piece of your own: the shared ones (`chebrium::design`, `chebrium::glide`)
+
+**Rule: look here first. If a program needs something that another program also draws, it belongs in `chebrium`, with a line in this
+list; never a second copy in a `bin/`.** (In December 2026 four programs each had their own sliding sidebar highlight, six had their own
+`card`, three their own chip, and the tooltips of the rail, the tabs and the dock all looked different. This section is what came of it.)
+
+| Need | Use | Notes |
+|---|---|---|
+| Highlight that slides to the chosen row of a list or sidebar | `glide::Highlight` | `hl.follow(Some(rect), ui.dt(), far) -> moving` then `hl.paint(ui, radius, colour, alpha)`; `paint_with(.., \|y\| area.y(y))` for a scrolled list. The edge it heads for runs ahead and the other lags, so it stretches while it travels and squeezes back; `far` = rows after which it jumps instead of gliding (`f32::MAX` never). Add `host.redraw \|= moving`. Keep it in your own state: `ui.anims` is cleared when a page opens |
+| Tooltip | `design::tooltip(ui, at, Side::Right/Below/Above, "text")` | a plate with a small point towards what it names; `at` is the edge of that thing |
+| Pill with a word | `design::chip(ui, x, y, text, tint) -> width` | quiet grey, or tinted |
+| Tag at the end of a row ("Installed") | `design::badge(ui, right, cy, text, colour) -> left` | |
+| Tab bar with icons, the open one showing its name letter by letter | `design::TabPill` | check `moving()` when you draw only on demand |
+| Box for a group of rows | `ui.card(rect, radius)` | follows the control texture the user chose; do not paint your own fill + hairline |
+| Colours of a surface, a card, a chosen row | `design::Tonal::new(accent, dark)` | tinted by the accent: `surface` (page), `container` (cards, sidebars), `container_high`, `primary_container` |
+| Search in any list | `find::Finder` | see "Searching a list" |
+| Cut an object out of a picture, read its text, search pictures by meaning | crate `memrium-vision` (`crates/vision`) | carries the neural networks: in a long-running program use `memrium_vision::client` (asks the `memrium_vision` program), not the engine |
+| Dictation / voice to text | `memrium_core::speech` | whisper.cpp on this computer; the same for the shell and Notes |
+| Reminders in text, the notes store | `memrium_core::remind`, `memrium_core::notes` | |
+| Scrolling, round buttons, seek lines, rows | `widgets::*` | see above |
+
+When you add a piece: put it in `chebrium`, give it a doc comment with a usage example, add a row above, and move the programs that
+had their own over to it in the same change. Programs that draw only when asked need a way to know the piece is still moving (a
+`moving()` or the return value of `follow`) and must set `host.redraw` from it.
+
+Finding copies: `grep -rn "fn card(\|fn chip(\|fn badge(\|side_hl\|Spring::new" shell/src/bin` shows what has not moved yet.
+
 ### Context menus and drops
 
 `chebrium::popmenu::PopMenu::new(at, Vec<appmenu::Item>)` is a right-click menu drawn in the window (submenus on hover,
@@ -143,7 +170,7 @@ keys, red `Item::danger()` entries). Open it from `App::raw_pointer` (button 0x1
 before the window's widgets (they go deaf), then `menu.draw(ui, held, size)` last -> `Outcome::{Open, Chosen(id), Closed}`;
 while it is open send keys to `PopMenu::key` first. `Host::drag_over` is where files dragged from another program are over
 the window (also set while `App::dropped` runs, so a drop can go to the row under it). `ui.edit_text(key)` reads a field's
-text while it is typed (a live filter). Reference: `src/bin/memrium_files`.
+text while it is typed (a live filter). Reference: `apps/files/src`.
 
 ## 5. Animation
 
@@ -159,6 +186,15 @@ In `draw`: `chrome::resize_borders(ui, host, size)` first; paint content; **last
 `chrome::integrated(ui, host, size, bar_h, used)` (window buttons over your content + drag area; `used` = a press hit
 your own toolbar widget). `chrome::titlebar(ui, host, w, title) -> height` for a classic header, `chrome::controls`
 for just the buttons. `App::background(look)` is the glass (don't paint the window opaque).
+
+## Dialog windows (settings, warnings, questions)
+A program may have any number of windows beside its main one, painted from the same state, no threads or channels.
+`App::dialogs()` lists the wanted ones (`DialogSpec::new(id, title, (w, h))`; asked after every frame, one no longer listed
+closes), `App::draw_dialog(id, ui, size, host)` paints one, `App::dialog_closed(id)` says the user shut it (close, Esc, the
+desktop). Inside, `host.drag` moves the window and `host.quit` closes that dialog only. `app::alert(ui, size, host, icon,
+heading, message, &["Cancel", "Delete"])` paints a whole warning (400 x 180 fits two lines) and returns the button pressed.
+A dialog is fixed-size and software drawn: no menus, GPU layer, drag and drop or clipboard. Example: Endorphin's settings
+and its "Remove this folder?".
 
 ## 7. Menus in the shell's bar
 
@@ -266,7 +302,7 @@ Your own drawing on the card — `chebrium::scene` (feature `gpu`)
   renders the scene into a texture of `dest`'s size on the picture layer's card, then shows it like a picture (glass
   panels over it work). Priority: `live` > `scene` > `layer`.
 - `scene::Offscreen::new(low_power)?.render(&mut scene, [w, h])` draws on a card of its own and reads back BGRA bytes:
-  use it in `Rig` tests (skip the test when it returns Err). Reference: `src/bin/memrium_maps` (`gpu.rs`, `card.rs`,
+  use it in `Rig` tests (skip the test when it returns Err). Reference: `apps/maps/src` (`gpu.rs`, `card.rs`,
   `tests.rs::card_frame`).
 - Keep a processor fallback for `gpu_layer == false` (the maps app keeps its old CPU renderer).
 
@@ -275,8 +311,24 @@ Your own drawing on the card — `chebrium::scene` (feature `gpu`)
 - Docs and comments in English; talk to the user in Ukrainian.
 - Use only `ui.ink` / `ui.accent` / `ui.dark` for colours so every theme works; status colours excepted.
 - Never leave a new motion static: ease hovers, spring pop-ins, glide selections.
-- Keep a module per feature next to `main.rs` (`src/bin/<app>/<module>.rs`, `mod x;`) instead of growing `main.rs`
+- Keep a module per feature next to `main.rs` (`shell/src/bin/<app>/<module>.rs`, `mod x;`) instead of growing `main.rs`
   (memrium_icons main.rs is already ~3800 lines).
+
+### Searching a list: `chebrium::find`
+
+Do not filter a list with `to_lowercase().contains(..)`: that misses `kadanov` for "Каданов" and every word typed in
+the wrong keyboard layout. Every list a person types into uses `Finder`, so all the programs agree:
+
+```rust
+let finder = chebrium::find::Finder::new(&self.search);       // once per change of the text
+let shown: Vec<usize> = finder.rank(&names);                  // matching indices, best first
+let ok = finder.matches(&format!("{} {}", title, artist));    // or one text at a time
+```
+
+`score` is 0 for no match; as written beats by sound, the start of a word beats the middle. An empty search matches
+everything (`is_empty`). Texts that belong together (a song's title, artist and album) go in as one string. On the
+phone, `MusicActivity.best(typed, texts)` asks the same code over JNI (`nativeScores`). `find::skeleton` is the sound of
+a text, if you need to index by it.
 
 ## 12. Desktop widgets that are programs of their own
 
@@ -307,7 +359,7 @@ Manifests are read at the shell's start from `$MEMRIUM_WIDGETS` (a `:` list), `~
 next to the shell binary (the Nix package puts them there), `widgets/manifests` of a checkout run from `target/<profile>`, and
 `$XDG_DATA_DIRS/memrium/widgets`. The first place that has a name wins.
 
-**How the shell treats it** (`src/bin/memrium_compositor/desk_apps.rs`)
+**How the shell treats it** (`shell/src/bin/memrium_compositor/desk_apps.rs`)
 - The desktop's right-click menu has **Add Widget** with every installed manifest. The entry is `[[desk_widgets]] kind = "ext:<name>"`
   with a `uid` in `config.toml`; the shell starts the program for each entry, once per session (a program that exits is not
   started again: take the widget off and add it again). A program started by hand is put on the desktop the same way.

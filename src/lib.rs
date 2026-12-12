@@ -26,6 +26,8 @@
 //! A program keeps a [`ui::State`] between frames, builds a [`ui::Ui`] over a [`draw::Draw`] each frame,
 //! calls the widgets and asks [`ui::Ui::animating`] whether another frame is needed.
 
+mod playful;
+pub mod stylesheet;
 pub mod anim;
 pub mod calc;
 #[cfg(feature = "appmenu")]
@@ -36,10 +38,16 @@ pub mod canvas;
 #[cfg(feature = "app")]
 pub mod dmabuf;
 #[cfg(feature = "app")]
+mod shadow;
+#[cfg(feature = "app")]
 pub mod chrome;
 pub mod design;
 pub mod draw;
+pub mod find;
+pub mod fonts;
 pub mod form;
+pub mod games;
+pub mod glide;
 pub mod glyphs;
 pub mod i18n;
 pub mod input;

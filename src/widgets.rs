@@ -253,6 +253,17 @@ pub fn jelly_button(ui: &mut Ui<'_>, cx: f32, cy: f32, d: f32, icon: &str, colou
 /// the ink on a program's surface); the end of the played part is a short upright pill that grows under the pointer.
 /// Presses and drags as [`seek_bar`].
 pub fn wave_bar(ui: &mut Ui<'_>, r: [f32; 4], value: &mut f32, alpha: f32, fill: Option<[f32; 3]>, rail: [f32; 3], playing: bool) -> Seek {
+    wave_bar_with(ui, r, value, alpha, fill, rail, playing, false)
+}
+
+/// [`wave_bar`] for a bar over a picture: the wave has a white halo, so it stays apart from a picture of its own
+/// colour (a cover's colour over a video that has that cover's colours).
+pub fn wave_bar_over_picture(ui: &mut Ui<'_>, r: [f32; 4], value: &mut f32, alpha: f32, fill: Option<[f32; 3]>, rail: [f32; 3], playing: bool) -> Seek {
+    wave_bar_with(ui, r, value, alpha, fill, rail, playing, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wave_bar_with(ui: &mut Ui<'_>, r: [f32; 4], value: &mut f32, alpha: f32, fill: Option<[f32; 3]>, rail: [f32; 3], playing: bool, halo: bool) -> Seek {
     let key = key_of(r) ^ 0x0300_0000_0000_0000;
     let cy = r[1] + r[3] / 2.0;
     let hot = [r[0] - 8.0, cy - 14.0, r[2] + 16.0, 28.0];
@@ -287,17 +298,32 @@ pub fn wave_bar(ui: &mut Ui<'_>, r: [f32; 4], value: &mut f32, alpha: f32, fill:
     let amp = r[3].max(4.0) * 0.9 * rise;
     let length = 24.0;
     let end = (fw - gap).max(0.0);
-    let mut x = 0.0;
-    while x <= end {
+    let line_y = |x: f32| {
         // calm at both ends, so the wave leaves the start and meets the knob on the line
         let taper = (x / 10.0).min((end - x) / 10.0).clamp(0.0, 1.0);
-        let y = cy + amp * taper * (x * std::f32::consts::TAU / length - phase).sin();
+        cy + amp * taper * (x * std::f32::consts::TAU / length - phase).sin()
+    };
+    if halo {
+        // a few wide white dots under the line (not as many as the line itself: a picture is already a lot to draw)
+        let size = thick + 5.0;
+        let mut x = 0.0;
+        while x <= end {
+            ui.fill([r[0] + x - size / 2.0, line_y(x) - size / 2.0, size, size], size / 2.0, [1.0; 3], 0.70 * alpha);
+            x += 6.0;
+        }
+    }
+    let mut x = 0.0;
+    while x <= end {
+        let y = line_y(x);
         ui.fill([r[0] + x - thick / 2.0, y - thick / 2.0, thick, thick], thick / 2.0, colour, 0.98 * alpha);
-        x += 0.8;
+        x += thick * 0.4;
     }
     // the knob: an upright pill
     let kh = r[3].max(4.0) * 3.2 + 6.0 * grown;
     let kw = thick + 1.5 * grown;
+    if halo {
+        ui.fill([kx - kw / 2.0 - 2.5, cy - kh / 2.0 - 2.5, kw + 5.0, kh + 5.0], kw / 2.0 + 2.5, [1.0; 3], 0.70 * alpha);
+    }
     ui.fill([kx - kw / 2.0, cy - kh / 2.0, kw, kh], kw / 2.0, colour, alpha);
     Seek { hover, dragging, at }
 }
@@ -309,7 +335,13 @@ pub fn wave_bar(ui: &mut Ui<'_>, r: [f32; 4], value: &mut f32, alpha: f32, fill:
 /// `hovered` is whether the pointer is on it (for a row in a [`scroll_area`], ask [`Scrolled::hit`]).
 pub fn list_row(ui: &mut Ui<'_>, r: [f32; 4], radius: f32, key: u64, hovered: bool, selected: bool) {
     let wash = ui.ease(key, if hovered { 1.0 } else { 0.0 }, 22.0);
-    if selected && ui.is_jelly() {
+    if let Some(s) = ui.style_rules() {
+        let (c, a) = ui.style_colour(if selected { &s.row_selected } else { &s.row_hover });
+        let a = a * if selected { 1.0 } else { wash };
+        if a > 0.001 {
+            ui.fill(r, radius, c, a);
+        }
+    } else if selected && ui.is_jelly() {
         // pale accent jelly: the row's text stays in ink
         let c = texture::jelly_pale(ui.dark, ui.accent, if ui.dark { 0.55 } else { 0.68 });
         texture::jelly(ui, r, radius, c, wash);
@@ -407,13 +439,15 @@ fn bar_draw(ui: &mut Ui<'_>, key: u64, track: [f32; 4], content: f32, viewport: 
     }
     let lift = ui.ease(key + 3, if hot || dragging { 1.0 } else { 0.0 }, 18.0);
     let (len, pos) = thumb(track[3], content, viewport, shown);
-    let bw = 4.0 + 3.0 * lift;
+    let styled = ui.style_rules();
+    let bw = styled.map_or(4.0, |s| s.scroll_width.clamp(2.0, BAR_ZONE - 5.0)) + 3.0 * lift;
     let x = track[0] + track[2] - 3.0 - bw;
     let ink = ui.ink;
     if lift > 0.01 {
         ui.fill([x, track[1], bw, track[3]], bw / 2.0, ink, 0.06 * lift);
     }
-    ui.fill([x, track[1] + pos, bw, len], bw / 2.0, ink, 0.26 + 0.22 * lift);
+    let (colour, alpha) = styled.map_or((ink, 0.26), |s| ui.style_colour(&s.scroll_colour));
+    ui.fill([x, track[1] + pos, bw, len], bw / 2.0, colour, (alpha + 0.22 * lift).min(1.0));
 }
 
 /// A scrollbar on its own, for a view that scrolls in its own way (a thread anchored at the bottom, a terminal's

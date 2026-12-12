@@ -295,7 +295,7 @@ pub struct Ui<'a> {
     pub changed: bool,
     anim: &'a mut Anims,
     cursor: &'a mut Cursor,
-    dt: f32,
+    pub(crate) dt: f32,
 }
 
 impl<'a> Ui<'a> {
@@ -337,7 +337,47 @@ impl<'a> Ui<'a> {
 
     /// Glide a value towards `target` (a sliding highlight, a switch knob ...): `speed` is how fast, per second.
     pub fn ease(&mut self, key: u64, target: f32, speed: f32) -> f32 {
-        self.anim.ease(key, target, speed, self.dt)
+        let motion = self.style_rules().map_or(1.0, |s| s.motion);
+        self.anim.ease(key, target, speed * motion, self.dt)
+    }
+
+    /// What the style file says for this window's light or dark, when there is one.
+    pub fn style_rules(&self) -> Option<&'static crate::stylesheet::Rules> {
+        self.controls.sheet.map(|s| s.rules(self.dark))
+    }
+
+    /// A colour of the style file worked out for this window, as (colour, alpha).
+    pub fn style_colour(&self, c: &crate::stylesheet::Colour) -> ([f32; 3], f32) {
+        c.resolve(self.accent, self.ink)
+    }
+
+    fn style_fill(&mut self, r: [f32; 4], radius: f32, c: &crate::stylesheet::Colour, fade: f32) {
+        let (rgb, a) = self.style_colour(c);
+        self.fill(r, radius, rgb, a * fade);
+    }
+
+    /// Draw `f` in the looks of a place the style file can speak of by name (`slider.volume { }`); `usual` is what the
+    /// program gives it when the file says nothing.
+    pub fn place<R>(&mut self, name: &str, usual: crate::design::Variant, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.controls;
+        self.controls = usual.apply(saved);
+        if let Some(p) = self.style_rules().and_then(|s| s.places.iter().find(|p| p.name == name)) {
+            if let Some(slider) = p.slider {
+                self.controls.parts[0] = slider;
+            }
+            if let Some(switch) = p.switch {
+                self.controls.switch = switch;
+            }
+        }
+        let tint = self.style_rules().and_then(|s| s.places.iter().find(|p| p.name == name)?.colour.clone());
+        let accent = self.accent;
+        if let Some(c) = tint {
+            self.accent = self.style_colour(&c).0;
+        }
+        let out = f(self);
+        self.accent = accent;
+        self.controls = saved;
+        out
     }
 
     /// Something drawn this frame moves on its own (a wave, a spinner): the host draws the next frame too.
@@ -458,6 +498,11 @@ impl<'a> Ui<'a> {
     /// A menu's sheet of glass; false where there is none and the menu is to paint its own (see `Draw::menu_glass`).
     pub fn menu_glass(&mut self, r: [f32; 4], radius: f32, strength: f32) -> bool {
         self.d.menu_glass(r, radius, strength, self.dark)
+    }
+
+    /// Frosted glass with no shadow round it; false when the painter or the theme has none.
+    pub fn bare_glass(&mut self, r: [f32; 4], radius: f32, strength: f32) -> bool {
+        self.d.bare_glass(r, radius, strength, self.dark)
     }
 
     pub fn glass(&mut self, r: [f32; 4], radius: f32, strength: f32) {
@@ -678,7 +723,16 @@ impl<'a> Ui<'a> {
         if active {
             self.edit_seen = true;
         }
-        if !self.bare {
+        if let (false, Some(s)) = (self.bare, self.style_rules()) {
+            let rad = s.field_radius.min(r[3] / 2.0);
+            if active {
+                self.style_fill([r[0] - 1.5, r[1] - 1.5, r[2] + 3.0, r[3] + 3.0], rad + 1.5, &s.field_focus, 1.0);
+                let page = crate::design::Tonal::new(self.accent, self.dark).surface;
+                self.fill(r, rad, page, 1.0);
+            }
+            let fill = self.style_colour(if active || hov { &s.field_hover } else { &s.field_bg });
+            self.hairline(r, rad, s.field_border.as_ref().filter(|_| !active), fill);
+        } else if !self.bare {
             if active {
                 self.fill([r[0] - 1.5, r[1] - 1.5, r[2] + 3.0, r[3] + 3.0], 8.0, self.accent, 0.55);
             }
@@ -853,6 +907,15 @@ impl<'a> Ui<'a> {
         crate::retro::key_body_shaped(self, r, face, ring, shadow, wsh, 0.0, round, depth);
     }
 
+    /// Draw what `f` draws with the sliders and switches of `variant`, then go back to the look there was.
+    pub fn variant<R>(&mut self, variant: crate::design::Variant, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.controls;
+        self.controls = variant.apply(saved);
+        let out = f(self);
+        self.controls = saved;
+        out
+    }
+
     pub fn toggle(&mut self, x: f32, y: f32, on: &mut bool) {
         // it takes the place of a 44 x 24 switch whatever its thickness: the track is lower when slim (centred in that
         // place) and the knob a squashed pill
@@ -869,6 +932,16 @@ impl<'a> Ui<'a> {
         let saved = self.tint;
         if self.tint.is_none() {
             self.tint = Some(self.tone(crate::style::Tone::Success));
+        }
+        if crate::playful::is_switch(self.controls.switch) {
+            let acc = self.accent_now();
+            self.tint = saved;
+            if self.click && hov {
+                *on = !*on;
+                self.changed = true;
+            }
+            crate::playful::switch(self, self.controls.switch, key, hit, t, if *on { 1.0 } else { 0.0 }, acc, hov);
+            return;
         }
         if self.controls.switch != crate::style::SwitchLook::Texture {
             let acc = self.accent_now();
@@ -901,11 +974,40 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// A fill, with a hairline of `border` round it when the style has one (the fill must then be solid).
+    fn hairline(&mut self, r: [f32; 4], rad: f32, border: Option<&crate::stylesheet::Colour>, fill: ([f32; 3], f32)) {
+        match border {
+            Some(edge) => {
+                self.style_fill(r, rad, edge, 1.0);
+                let line = self.dev_px(1.0);
+                self.fill([r[0] + line, r[1] + line, r[2] - 2.0 * line, r[3] - 2.0 * line], (rad - line).max(0.0), fill.0, fill.1);
+            }
+            None => self.fill(r, rad, fill.0, fill.1),
+        }
+    }
+
     /// A push button in one of the looks of `PARTS`; the colour its label wants.
     fn button_look(&mut self, r: [f32; 4], rad: f32, primary: bool, hov: bool) -> [f32; 3] {
         let (ink, acc, dark) = (self.ink, self.accent, self.dark);
         let h = if hov { 1.0 } else { 0.0 };
         let line = 1.5;
+        if let (1, Some(sheet)) = (self.controls.parts[3], self.controls.sheet) {
+            let s = sheet.rules(dark);
+            let (back, label) = match (primary, hov) {
+                (true, false) => (&s.primary, &s.primary_text),
+                (true, true) => (&s.primary_hover, &s.primary_text),
+                (false, false) => (&s.button, &s.button_text),
+                (false, true) => (&s.button_hover, &s.button_text),
+            };
+            let (c, a) = back.resolve(acc, ink);
+            let border = match (&s.button_border_hover, hov) {
+                (Some(over), true) => Some(over),
+                _ if primary => s.button_border.as_ref().map(|_| &s.primary_hover),
+                _ => s.button_border.as_ref(),
+            };
+            self.hairline(r, rad, border, (c, a));
+            return label.resolve(acc, ink).0;
+        }
         match self.controls.parts[3] {
             1 => {
                 if primary {
@@ -933,6 +1035,17 @@ impl<'a> Ui<'a> {
                     ink
                 }
             }
+            5 => {
+                // libadwaita: 10 % ink (15 % under the pointer), the main one solid in the accent
+                if primary {
+                    self.fill(r, rad, acc, 1.0);
+                    self.fill(r, rad, [1.0; 3], 0.10 * h);
+                    [1.0; 3]
+                } else {
+                    self.fill(r, rad, ink, 0.10 + 0.05 * h);
+                    ink
+                }
+            }
             _ => {
                 // lift: a flat body standing on its own shadow
                 let c = if primary { acc } else if dark { [0.30, 0.31, 0.37] } else { [0.97, 0.97, 0.98] };
@@ -955,7 +1068,35 @@ impl<'a> Ui<'a> {
                 self.fill(r, rad, c, if lit { 1.0 } else { 0.30 });
                 self.fill([r[0] + 1.5, r[1] + 1.5, r[2] - 3.0, r[3] - 3.0], (rad - 1.5).max(0.0), if dark { [0.12, 0.125, 0.16] } else { [1.0; 3] }, 1.0);
             }
+            4 => {
+                // libadwaita: 10 % ink, a ring of the accent while it is being typed in
+                let rr = rad.min(9.0);
+                if lit {
+                    self.fill([r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0], rr + 1.0, acc, 1.0);
+                    self.fill(r, rr, if dark { [0.14, 0.14, 0.16] } else { [1.0; 3] }, 1.0);
+                } else {
+                    self.fill(r, rr, ink, 0.10);
+                }
+            }
             _ => self.fill(r, rad.min(8.0), ink, if lit { 0.12 } else { 0.08 }),
+        }
+    }
+
+    /// The box of a check box or radio button as the style file has it: a ringed bed that the accent grows over.
+    fn style_box(&mut self, r: [f32; 4], s: &'static crate::stylesheet::Rules, radius: f32, t: f32, hov: bool) {
+        self.style_fill(r, radius, &s.check_border, if hov { 1.4 } else { 1.0 });
+        self.style_fill([r[0] + 1.5, r[1] + 1.5, r[2] - 3.0, r[3] - 3.0], (radius - 1.5).max(0.0), &s.check_bg, 1.0);
+        if t > 0.01 {
+            let grow = r[2] * (0.55 + 0.45 * t);
+            let g = [r[0] + (r[2] - grow) / 2.0, r[1] + (r[3] - grow) / 2.0, grow, grow];
+            match &s.check_on_border {
+                Some(edge) => {
+                    self.style_fill(g, radius * grow / r[2], edge, t);
+                    let (c, a) = self.style_colour(&s.check_on);
+                    self.fill([g[0] + 1.5, g[1] + 1.5, g[2] - 3.0, g[3] - 3.0], (radius * grow / r[2] - 1.5).max(0.0), c, a * t);
+                }
+                None => self.style_fill(g, radius * grow / r[2], &s.check_on, t),
+            }
         }
     }
 
@@ -969,7 +1110,11 @@ impl<'a> Ui<'a> {
             _ => (5.0, 1.5),
         };
         let look = self.controls.parts[1];
-        if look == 3 {
+        if look == 5 {
+            // libadwaita: a box of 15 % ink, solid accent with a white tick when on
+            self.fill(r, 5.0, if t > 0.5 { acc } else { ink }, if t > 0.5 { 1.0 } else if hov { 0.22 } else { 0.15 });
+            self.glyph(r[0] + 9.0, r[1] + 9.0, 13.0 * (0.6 + 0.4 * t), "check", [1.0; 3], t);
+        } else if look == 3 {
             // no box: an outline that the tick fills
             self.fill(r, rad, ink, if hov { 0.35 } else { 0.22 });
             self.fill([r[0] + line, r[1] + line, r[2] - 2.0 * line, r[3] - 2.0 * line], rad - line, fresh, 1.0);
@@ -1011,7 +1156,7 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A slider's rail and knob in one of the looks of `PARTS` (2 hairline, 3 volume bar, 4 bead, 5 glow).
+    /// A slider's rail and knob in one of the looks of `PARTS` (2 hairline, 3 volume bar, 4 bead, 5 glow, 6 disc handle).
     fn slider_look(&mut self, look: u8, track: [f32; 4], kx: f32, cy: f32, lit: bool) {
         let (ink, acc, dark) = (self.ink, self.accent, self.dark);
         let white = [1.0; 3];
@@ -1035,6 +1180,15 @@ impl<'a> Ui<'a> {
                 self.fill([x, track[1], reach, track[3]], rad, acc, 1.0);
                 self.fill([kx - 13.0, cy - 10.0, 26.0, 26.0], 13.0, [0.0; 3], 0.14);
                 self.fill([kx - 13.0, cy - 13.0, 26.0, 26.0], 13.0, if dark { [0.88, 0.89, 0.93] } else { white }, 1.0);
+            }
+            7 => {
+                // libadwaita: a trough of 15 % ink, the accent up to the knob, a white knob with a soft shadow under it
+                self.fill(track, rad, ink, if lit { 0.20 } else { 0.15 });
+                self.fill([x, track[1], reach.max(track[3]), track[3]], rad, acc, 1.0);
+                let k = crate::design::KNOB;
+                self.fill([kx - k / 2.0, cy - k / 2.0 + 2.0, k, k], k / 2.0, [0.0, 0.0, 0.02], 0.10);
+                self.fill([kx - k / 2.0, cy - k / 2.0 + 1.0, k, k], k / 2.0, [0.0, 0.0, 0.02], 0.12);
+                self.fill([kx - k / 2.0, cy - k / 2.0, k, k], k / 2.0, if dark { [0.94, 0.94, 0.96] } else { white }, 1.0);
             }
             _ => {
                 self.fill(track, rad, ink, 0.12);
@@ -1062,24 +1216,27 @@ impl<'a> Ui<'a> {
         let kx = x + 3.0 + t * (w - h);
         let wash = if hov { 0.06 } else { 0.0 };
         match self.controls.switch {
-            S::Classic | S::Texture => {
+            // (the playful looks are drawn by `playful` before this is reached)
+            S::Classic | S::Texture | S::Drop | S::Wave | S::Comb | S::Beads | S::Orbit | S::Ink => {
                 self.fill(r, h / 2.0, col, 1.0);
                 self.fill([kx, y + 4.0, k, k], k / 2.0, [0.0; 3], 0.16);
                 self.fill([kx, y + 3.0, k, k], k / 2.0, white, 1.0);
                 self.fill([kx, y + 3.0, k, k], k / 2.0, ink, wash);
             }
             S::Handle => {
-                let (hw, hh) = (6.0, h - 2.0);
-                let cx = x + 7.0 + t * (w - 14.0);
-                let (l, rr) = ((cx - hw / 2.0 - 5.0 - x).max(0.0), (x + w - cx - hw / 2.0 - 5.0).max(0.0));
-                let th = h * 0.6;
+                // the same pieces as the slider's disc handle: an accent rail, a pale bed, a round handle with a small gap round it
+                let hd = (h - 4.0).min(crate::design::KNOB);
+                let gap = 3.0;
+                let cx = x + hd / 2.0 + 1.0 + t * (w - hd - 2.0);
+                let (l, rr) = ((cx - hd / 2.0 - gap - x).max(0.0), (x + w - cx - hd / 2.0 - gap).max(0.0));
+                let th = hd * crate::design::RAIL / crate::design::KNOB;
                 if l > 0.5 {
                     self.fill([x, y + (h - th) / 2.0, l, th], th / 2.0, acc, 1.0);
                 }
                 if rr > 0.5 {
                     self.fill([x + w - rr, y + (h - th) / 2.0, rr, th], th / 2.0, off, 1.0);
                 }
-                self.fill([cx - hw / 2.0, y + (h - hh) / 2.0, hw, hh], hw / 2.0, acc, 1.0);
+                self.fill([cx - hd / 2.0, y + (h - hd) / 2.0, hd, hd], hd / 2.0, acc, 1.0);
             }
             S::Ring => {
                 let fresh = if dark { [0.10, 0.105, 0.13] } else { white };
@@ -1110,6 +1267,19 @@ impl<'a> Ui<'a> {
         let t = self.ease(key, if *on { 1.0 } else { 0.0 }, 18.0);
         let r = [x, y + 1.0, 18.0, 18.0];
         let (ink, accent) = (self.ink, self.accent);
+        if let Some(s) = self.style_rules() {
+            self.style_box(r, s, s.check_radius, t, hov);
+            if t > 0.01 {
+                let mark = self.style_colour(&s.check_mark).0;
+                self.glyph(r[0] + 9.0, r[1] + 9.0, 13.0 * (0.6 + 0.4 * t), "check", mark, t);
+            }
+            self.text(x + 28.0, y + 14.5, label, 13.0, false, ink, 0.92, Align::Left);
+            if self.click && hov {
+                *on = !*on;
+                self.changed = true;
+            }
+            return;
+        }
         if self.controls.parts[1] != 0 {
             self.check_look(r, t, hov);
             self.text(x + 28.0, y + 14.5, label, 13.0, false, ink, 0.92, Align::Left);
@@ -1151,6 +1321,24 @@ impl<'a> Ui<'a> {
         let on = *sel == index;
         let t = self.ease(key, if on { 1.0 } else { 0.0 }, 18.0);
         let (ink, accent) = (self.ink, self.accent);
+        if let Some(s) = self.style_rules() {
+            // a ring that turns to the accent, with a dot of it inside
+            let (cx, cy) = (x + 9.0, y + 10.0);
+            self.style_fill([x, y + 1.0, 18.0, 18.0], 9.0, &s.check_border, if hov { 1.4 } else { 1.0 });
+            self.style_fill([x, y + 1.0, 18.0, 18.0], 9.0, s.check_on_border.as_ref().unwrap_or(&s.check_on), t);
+            self.style_fill([x + 1.5, y + 2.5, 15.0, 15.0], 7.5, &s.check_bg, 1.0);
+            if t > 0.01 {
+                let d = 9.0 * t;
+                self.style_fill([cx - d / 2.0, cy - d / 2.0, d, d], d / 2.0, s.check_on_border.as_ref().unwrap_or(&s.check_on), t);
+            }
+            self.text(x + 28.0, y + 14.5, label, 13.0, false, ink, 0.92, Align::Left);
+            if self.click && hov && !on {
+                *sel = index;
+                self.changed = true;
+                return true;
+            }
+            return false;
+        }
         if self.controls.parts[2] != 0 {
             self.radio_look([x, y + 1.0, 18.0, 18.0], t, hov);
             self.text(x + 28.0, y + 14.5, label, 13.0, false, ink, 0.92, Align::Left);
@@ -1343,10 +1531,28 @@ impl<'a> Ui<'a> {
             *self.drag = Some(id);
         }
         let look = self.controls.parts[0];
-        let handle = look == 1 || (look == 0 && self.controls.kind == crate::style::ControlKind::Jelly);
+        if look >= crate::playful::FIRST_SLIDER {
+            let held = self.held && *self.drag == Some(id);
+            if held {
+                let nv = min + ((self.mouse[0] - r[0]) / r[2].max(1.0)).clamp(0.0, 1.0) * (max - min);
+                if (nv - *v).abs() > 1e-4 {
+                    *v = nv;
+                    self.changed = true;
+                }
+            }
+            let t = ((*v - min) / (max - min)).clamp(0.0, 1.0);
+            let (acc, hover) = (self.accent_now(), self.hit(hot));
+            crate::playful::slider(self, look, id * 64, r, t, acc, held, hover);
+            return held;
+        }
+        let round = look == 6;
+        let adw = look == 7;
+        let handle = look == 1 || round || (look == 0 && self.controls.kind == crate::style::ControlKind::Jelly);
         // 2 hairline, 3 volume bar, 4 bead, 5 glow: their own rail and knob
-        let other = look >= 2;
-        let (kw, kh) = if handle { (6.0, 30.0) } else if other { [(16.0, 16.0), (2.0, 22.0), (26.0, 26.0), (16.0, 16.0)][look as usize - 2] } else if self.flat() { (self.controls.thick(18.0, 16.0), self.controls.thick(11.0, 16.0)) } else { (self.controls.thick(20.0, 21.0), self.controls.thick(13.0, 21.0)) };
+        let other = (2..6).contains(&look) || adw;
+        let sheet = self.controls.sheet.filter(|_| round).map(|s| s.rules(self.dark));
+        let dot = sheet.map_or(crate::design::DOT, |s| s.knob);
+        let (kw, kh) = if round { (dot, dot) } else if adw { (crate::design::KNOB, crate::design::KNOB) } else if handle { (6.0, 30.0) } else if other { [(16.0, 16.0), (2.0, 22.0), (26.0, 26.0), (16.0, 16.0)][look as usize - 2] } else if self.flat() { (self.controls.thick(18.0, 16.0), self.controls.thick(11.0, 16.0)) } else { (self.controls.thick(20.0, 21.0), self.controls.thick(13.0, 21.0)) };
         // the knob stays on the track: at either end its side is flush with the track's end
         let travel = (r[2] - kw).max(1.0);
         let x0 = r[0] + kw / 2.0;
@@ -1366,7 +1572,7 @@ impl<'a> Ui<'a> {
         let cy = r[1] + r[3] / 2.0;
         // a groove with the accent filling it to the knob's middle, and a round domed knob
         // slim: a thin rail and a knob squashed into a short pill
-        let rail = if other { [2.0, 22.0, 5.0, 8.0][look as usize - 2] } else if handle { self.controls.thick(10.0, 14.0) } else if self.flat() { self.controls.thick(3.0, 6.0) } else { self.controls.thick(4.0, 8.0) };
+        let rail = if adw { crate::design::RAIL } else if other { [2.0, 22.0, 5.0, 8.0][look as usize - 2] } else if round { sheet.map_or(crate::design::RAIL, |s| s.rail) } else if handle { self.controls.thick(10.0, 14.0) } else if self.flat() { self.controls.thick(3.0, 6.0) } else { self.controls.thick(4.0, 8.0) };
         let track = self.grid_rect([r[0], cy - rail / 2.0, r[2], rail]);
         if !handle && !other {
             self.groove(track, track[3] / 2.0, 0.0);
@@ -1392,11 +1598,12 @@ impl<'a> Ui<'a> {
             // a tall pill handle with a gap round it: the accent runs up to it, a pale bed from it to the end
             let (dark, ink, acc) = (self.dark, self.ink, self.accent_now());
             let grow = self.ease(id * 64 + 9, if held && self.held { 1.0 } else if self.hit(hot) { 0.5 } else { 0.0 }, 18.0);
-            let (hw, hh) = (w + 2.0 * grow, h + 4.0 * grow);
-            let gap = 5.0;
+            let (hw, hh) = (w + 2.0 * grow, h + if round { 2.0 } else { 4.0 } * grow);
+            let gap = if round { sheet.map_or(3.0, |s| s.gap) } else { 5.0 };
             let rad = track[3] / 2.0;
             let bed = if dark { [0.24, 0.25, 0.31] } else { [0.86, 0.87, 0.91] };
-            let _ = ink;
+            // the style file may colour both sides
+            let (acc, bed) = sheet.map_or((acc, bed), |s| (s.slider_colour.resolve(acc, ink).0, s.bed.resolve(acc, ink).0));
             let left = (kx - hw / 2.0 - gap - track[0]).max(0.0);
             let right = (track[0] + track[2] - (kx + hw / 2.0 + gap)).max(0.0);
             if left > 0.5 {
@@ -1405,7 +1612,10 @@ impl<'a> Ui<'a> {
             if right > 0.5 {
                 self.fill([track[0] + track[2] - right, track[1], right, track[3]], rad, bed, 1.0);
             }
-            self.fill([kx - hw / 2.0, cy - hh / 2.0, hw, hh], hw / 2.0, acc, 1.0);
+            let knob = [kx - hw / 2.0, cy - hh / 2.0, hw, hh];
+            let fill = sheet.and_then(|s| s.knob_colour.as_ref()).map_or((acc, 1.0), |c| self.style_colour(c));
+            let edge = sheet.and_then(|s| if grow > 0.2 && s.knob_border.is_some() { Some(&s.slider_colour) } else { s.knob_border.as_ref() });
+            self.hairline(knob, hw / 2.0, edge, fill);
             return held && self.held;
         }
         self.groove_fill([track[0], track[1], (kx - track[0]).max(0.0), track[3]], track[3] / 2.0);
@@ -1423,7 +1633,14 @@ impl<'a> Ui<'a> {
         let flat = self.flat();
         // pixel perfect: the groove and the resting pill have every edge on a device pixel
         let r = self.grid_rect(r);
-        self.groove(r, (r[3] / 2.0).min(14.0), 0.0);
+        let styled = self.style_rules();
+        match styled {
+            Some(s) => {
+                let rad = self.controls.radius((r[3] / 2.0).min(14.0));
+                self.style_fill(r, rad, &s.segment_bg, 1.0);
+            }
+            None => self.groove(r, (r[3] / 2.0).min(14.0), 0.0),
+        }
         // the pill fills the groove's height edge to edge (no margin round it: any gap reads as a seam)
         let inset = 0.0;
         let sw = (r[2] - 2.0 * inset) / n;
@@ -1442,7 +1659,10 @@ impl<'a> Ui<'a> {
             // the rim only a shade lighter than the face: a pale rim reads as a gap between the pill and the groove
             ring = face.map(|v| v + (1.0 - v) * 0.16);
         }
-        if flat {
+        if let Some(s) = styled {
+            let rad = self.controls.radius((pill[3] / 2.0).min(14.0));
+            self.style_fill(pill, rad, &s.segment_selected, 1.0);
+        } else if flat {
             // the same roundness as the groove it sits in: a squarer pill in a round groove reads as a mistake
             let rad = self.controls.radius((pill[3] / 2.0).min(14.0));
             self.fill(pill, rad, if accent_pick { self.accent_now() } else { [1.0; 3] }, if accent_pick { 1.0 } else if self.dark { 0.20 } else { 0.95 });
@@ -1469,6 +1689,7 @@ impl<'a> Ui<'a> {
             let hover = self.ease(base + 1 + i as u64, if hov && !selected { 1.0 } else { 0.0 }, 22.0);
             // on an accent-coloured pill the label is white
             let on_pill = if matches!(self.controls.kind, crate::style::ControlKind::Mono | crate::style::ControlKind::Jelly) { texture::on_solid(self) } else if accent_pick { [1.0; 3] } else { self.ink };
+            let on_pill = styled.map_or(on_pill, |s| self.style_colour(&s.segment_text).0);
             let text = [0, 1, 2].map(|c| self.ink[c] + (on_pill[c] - self.ink[c]) * near);
             self.text(sr[0] + sr[2] / 2.0, sr[1] + sr[3] / 2.0 + 4.5, o, 12.0, selected, text, 0.72 + 0.28 * near + 0.1 * hover, Align::Center);
             if self.click && hov && !selected {

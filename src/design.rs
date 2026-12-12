@@ -11,6 +11,8 @@
 
 use crate::style::{Controls, ControlKind, SwitchLook};
 use crate::ui::texture::{from_oklch, oklch};
+use crate::draw::Align;
+use crate::ui::Ui;
 
 /// The spacing scale, on a 4 px grid.
 pub mod space {
@@ -23,7 +25,7 @@ pub mod space {
 }
 
 /// The corner radii: small (chips, fields), medium (cards, menus), large (sheets, windows). Buttons and switches are
-/// full pills.
+/// rounded rectangles (about 14 px on a button of 34, see [`controls`]); only switches are full pills.
 pub mod radius {
     pub const S: f32 = 8.0;
     pub const M: f32 = 14.0;
@@ -49,6 +51,14 @@ pub mod motion {
     /// a page, a sheet, a window
     pub const SLOW: u32 = 360;
 }
+
+/// The proportions of controls, taken from libadwaita (its stylesheet: a button or a field is 34 px tall, a slider's handle
+/// and a switch's knob 20 px, a slider's trough 10 px): one knob and one rail for every slider and switch.
+pub const CONTROL: f32 = 34.0;
+pub const KNOB: f32 = 20.0;
+pub const RAIL: f32 = 10.0;
+/// The handle of this language's own slider (the `disc` look): smaller than libadwaita's knob.
+pub const DOT: f32 = 16.0;
 
 /// The smallest a thing that is pressed may be (px).
 pub const TARGET: f32 = 40.0;
@@ -114,6 +124,42 @@ impl Tonal {
         }
     }
 
+    /// The colours of libadwaita (its stylesheet: window, sidebar, card, popover; the blue `#3584e4` accent), in the light or
+    /// the dark look.
+    pub fn adwaita(dark: bool) -> Tonal {
+        let c = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+        let primary = c(0x35, 0x84, 0xe4);
+        if dark {
+            Tonal {
+                surface: c(0x22, 0x22, 0x26),
+                container: c(0x2e, 0x2e, 0x32),
+                container_high: c(0x36, 0x36, 0x3a),
+                on_surface: [1.0; 3],
+                on_surface_variant: c(0xc0, 0xbf, 0xc4),
+                outline: c(0x5e, 0x5c, 0x64),
+                outline_variant: c(0x3d, 0x3d, 0x42),
+                primary,
+                on_primary: [1.0; 3],
+                primary_container: c(0x2a, 0x45, 0x70),
+                on_primary_container: c(0xd8, 0xe6, 0xfb),
+            }
+        } else {
+            Tonal {
+                surface: c(0xfa, 0xfa, 0xfb),
+                container: c(0xeb, 0xeb, 0xed),
+                container_high: [1.0; 3],
+                on_surface: c(0x33, 0x33, 0x36),
+                on_surface_variant: c(0x77, 0x76, 0x7b),
+                outline: c(0xc0, 0xbf, 0xbc),
+                outline_variant: c(0xde, 0xdd, 0xda),
+                primary,
+                on_primary: [1.0; 3],
+                primary_container: c(0xd8, 0xe6, 0xfb),
+                on_primary_container: c(0x1c, 0x3f, 0x73),
+            }
+        }
+    }
+
     /// The colour of a surface raised by `level` (0 the page .. 5 the highest): depth told by tone, as in Material, with no
     /// shadow needed.
     pub fn elevated(&self, level: u8) -> [f32; 3] {
@@ -123,10 +169,88 @@ impl Tonal {
     }
 }
 
-/// How controls are built in this language: flat tonal fills (no gradients, no gloss), pill buttons that are filled, a
-/// slider with a tall handle in a gap, round-cornered check boxes and filled fields, the chosen segment in the accent.
+/// How controls are built in this language: flat tonal fills (no gradients, no gloss), rounded buttons that are filled, a
+/// slider with an accent rail, a pale bed and a round handle in a small gap, the liquid Drop switch, round-cornered check
+/// boxes and filled fields, the chosen segment in the accent.
 pub fn controls() -> Controls {
-    Controls { kind: ControlKind::Flat, depth: 0.0, round: 1.0, accent_pick: true, thickness: 1.0, switch: SwitchLook::Classic, parts: [1, 1, 1, 1, 3], ..Controls::default() }
+    // the parts the style file does not speak of yet are set here
+    styled(crate::stylesheet::Sheet::memrium())
+}
+
+/// The controls of this language with the looks of a style file.
+pub fn styled(sheet: &'static crate::stylesheet::Sheet) -> Controls {
+    sheet.apply(Controls { accent_pick: true, parts: [6, 1, 1, 1, 3], ..Controls::default() })
+}
+
+/// A container of the page: its tone with a hairline of `outline_variant` round it, inside `r`.
+pub fn container(ui: &mut Ui<'_>, t: &Tonal, r: [f32; 4], corner: f32) {
+    let (mut edge, mut fill, mut corner) = (t.outline_variant, t.container, corner);
+    if let Some(s) = ui.controls.sheet {
+        let rules = s.rules(ui.dark);
+        (edge, fill, corner) = (rules.border.resolve(ui.accent, ui.ink).0, rules.container.resolve(ui.accent, ui.ink).0, rules.radius);
+    }
+    ui.fill(r, corner, edge, 1.0);
+    let line = ui.dev_px(1.0);
+    ui.fill([r[0] + line, r[1] + line, r[2] - 2.0 * line, r[3] - 2.0 * line], (corner - line).max(0.0), fill, 1.0);
+}
+
+/// The variants of the slider and the switch. They live side by side: a program gives each control the one that suits
+/// it (a wave for volume, a comb for brightness) with [`Ui::variant`](crate::ui::Ui::variant), in one window, whatever
+/// look the desktop has chosen for the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    /// the plain one of this language ([`controls`])
+    Plain,
+    /// a liquid knob that lifts a bubble with the value
+    Drop,
+    /// a wave as high as the value: sound
+    Wave,
+    /// bars that rise where the value is: fine settings
+    Comb,
+    /// an abacus: small counts
+    Beads,
+    /// a bow of dots, a ring for a switch
+    Arc,
+    /// dots that soak: quiet, for long lists
+    Ink,
+}
+
+impl Variant {
+    pub const ALL: [Variant; 7] = [Variant::Plain, Variant::Drop, Variant::Wave, Variant::Comb, Variant::Beads, Variant::Arc, Variant::Ink];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Variant::Plain => "Plain",
+            Variant::Drop => "Drop",
+            Variant::Wave => "Wave",
+            Variant::Comb => "Comb",
+            Variant::Beads => "Beads",
+            Variant::Arc => "Arc",
+            Variant::Ink => "Ink",
+        }
+    }
+
+    /// `base` with the slider and the switch of this variant; everything else stays.
+    pub fn apply(self, mut base: Controls) -> Controls {
+        let (slider, switch) = match self {
+            Variant::Plain => ("disc", SwitchLook::Drop),
+            Variant::Drop => ("drop", SwitchLook::Drop),
+            Variant::Wave => ("wave", SwitchLook::Wave),
+            Variant::Comb => ("comb", SwitchLook::Comb),
+            Variant::Beads => ("beads", SwitchLook::Beads),
+            Variant::Arc => ("arc", SwitchLook::Orbit),
+            Variant::Ink => ("ink", SwitchLook::Ink),
+        };
+        base.parts[0] = crate::style::part_look(0, slider);
+        base.switch = switch;
+        base
+    }
+}
+
+/// The controls of libadwaita: rounded squares of 9 px (not pills), buttons and fields that are a tenth of ink, a trough of
+/// 10 px with a white 20 px knob, a classic switch, boxes of 15 % ink, the chosen segment a lighter key.
+pub fn adwaita_controls() -> Controls {
+    Controls { kind: ControlKind::Flat, depth: 0.0, round: 0.35, accent_pick: false, thickness: 1.0, switch: SwitchLook::Classic, parts: [7, 5, 3, 5, 4], ..Controls::default() }
 }
 
 #[cfg(test)]
@@ -160,5 +284,155 @@ mod tests {
         assert_eq!(t.elevated(0), t.surface);
         assert_eq!(t.elevated(5), t.container_high);
         assert!(lum(t.elevated(2)) > lum(t.elevated(1)));
+    }
+}
+
+/// Compact tabs, for the pages of one place: a small pill of signs, centred, where only the open one has its name, in
+/// the accent, and the others tell theirs under the pointer. The widths glide from one tab to the next.
+///
+/// A small pill with a word in it, left edge at `x`, top at `y`; `tint` colours it (quiet grey when `None`). Returns the
+/// room it took, with a gap for the next one.
+pub fn chip(ui: &mut Ui<'_>, x: f32, y: f32, label: &str, tint: Option<[f32; 3]>) -> f32 {
+    let w = ui.measure_raw(label, 11.5, true) + 16.0;
+    let (ink, col) = (ui.ink, tint.unwrap_or(ui.ink));
+    ui.fill([x, y, w, 20.0], 10.0, col, if tint.is_some() { 0.18 } else { 0.08 });
+    ui.text_raw(x + 8.0, y + 14.5, label, 11.5, true, if tint.is_some() { col } else { ink }, if tint.is_some() { 1.0 } else { 0.62 }, Align::Left);
+    w + 6.0
+}
+
+/// A tinted tag such as "Installed" at the end of a row: its right edge at `right`, centred on `cy`. Returns its left edge.
+pub fn badge(ui: &mut Ui<'_>, right: f32, cy: f32, label: &str, colour: [f32; 3]) -> f32 {
+    let tw = ui.measure(label, 10.5, true);
+    let r = [right - tw - 16.0, cy - 9.0, tw + 16.0, 18.0];
+    ui.fill(r, 9.0, colour, if ui.dark { 0.24 } else { 0.14 });
+    ui.text(r[0] + 8.0, cy + 3.8, label, 10.5, true, colour, 1.0, Align::Left);
+    r[0]
+}
+
+/// Which side of the thing it names a tooltip stands on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Right,
+    Below,
+    Above,
+}
+
+/// The one tooltip of every program: a plate with a small point towards what it names. `at` is the edge of that thing the
+/// plate touches (the middle of its right side for `Right`, of its bottom for `Below`, of its top for `Above`).
+pub fn tooltip(ui: &mut Ui<'_>, at: [f32; 2], side: Side, text: &str) {
+    const POINT: f32 = 6.0;
+    const GAP: f32 = 2.0;
+    let (h, pad) = (26.0, 10.0);
+    let w = ui.measure(text, self::text::LABEL.0, false) + 2.0 * pad;
+    let (plate, alpha) = (ui.ink, 0.92);
+    let ink_on = if ui.dark { [0.08; 3] } else { [1.0; 3] };
+    let r = match side {
+        Side::Right => [at[0] + GAP + POINT, at[1] - h / 2.0, w, h],
+        Side::Below => [at[0] - w / 2.0, at[1] + GAP + POINT, w, h],
+        Side::Above => [at[0] - w / 2.0, at[1] - GAP - POINT - h, w, h],
+    };
+    ui.fill(r, radius::S, plate, alpha);
+    // the point is built of one-pixel lines, widest where it meets the plate
+    let rows = 11;
+    for k in 0..rows {
+        let len = (POINT * (1.0 - (k as f32 - (rows as f32 - 1.0) / 2.0).abs() / (rows as f32 / 2.0 + 0.5))).ceil().max(1.0);
+        let off = k as f32 - (rows as f32 - 1.0) / 2.0;
+        let line = match side {
+            Side::Right => [r[0] - len, at[1] + off - 0.5, len + 0.5, 1.0],
+            Side::Below => [at[0] + off - 0.5, r[1] - len, 1.0, len + 0.5],
+            Side::Above => [at[0] + off - 0.5, r[1] + r[3] - 0.5, 1.0, len + 0.5],
+        };
+        ui.fill(line, 0.0, plate, alpha);
+    }
+    ui.text(r[0] + r[2] / 2.0, r[1] + h / 2.0 + 4.5, text, self::text::LABEL.0, false, ink_on, 1.0, Align::Center);
+}
+
+/// The caller keeps the `TabPill` for as long as the tabs are on screen.
+#[derive(Default)]
+pub struct TabPill {
+    /// the tabs drawn last, by name, with each one's width on its way
+    widths: Vec<(String, f32)>,
+    /// some tab was still opening or closing in the last frame
+    moving: bool,
+}
+
+impl TabPill {
+    /// How tall the pill is.
+    pub const HEIGHT: f32 = TARGET;
+    /// A closed tab.
+    const TAB: f32 = 46.0;
+
+    /// Is a tab still opening or closing? (A program that draws only when asked wants another frame while it is.)
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
+    /// Draw `tabs` (sign, name) in the middle of `r`, `open` being the chosen one; returns the one that was clicked.
+    pub fn draw(&mut self, ui: &mut Ui<'_>, r: [f32; 4], tabs: &[(&str, &str)], open: usize) -> Option<usize> {
+        let (ink, accent, h) = (ui.ink, ui.accent, Self::HEIGHT);
+        let full: Vec<f32> = tabs.iter().map(|&(_, name)| Self::TAB + space::M + ui.measure(name, text::BODY.0, true)).collect();
+        let want = |i: usize| if i == open { full[i] } else { Self::TAB };
+        // (another set of tabs starts as it should be, without sliding there)
+        if self.widths.len() != tabs.len() || self.widths.iter().zip(tabs).any(|(w, t)| w.0 != t.1) {
+            self.widths = tabs.iter().enumerate().map(|(i, t)| (t.1.to_string(), want(i))).collect();
+        }
+        let glide = 1.0 - (-16.0 * ui.dt).exp();
+        self.moving = false;
+        for (i, w) in self.widths.iter_mut().enumerate() {
+            w.1 += (want(i) - w.1) * glide;
+            if (want(i) - w.1).abs() < 0.3 {
+                w.1 = want(i);
+            } else {
+                self.moving = true;
+            }
+        }
+        let total: f32 = self.widths.iter().map(|w| w.1).sum::<f32>() + 2.0 * space::XS;
+        let mut x = (r[0] + (r[2] - total) / 2.0).round();
+        // an opaque bed, so a page can scroll under it
+        ui.fill([x, r[1], total, h], h / 2.0, Tonal::new(accent, ui.dark).container, 1.0);
+        x += space::XS;
+        let (mut clicked, mut hint) = (None, None);
+        for (i, (&(icon, name), w)) in tabs.iter().zip(&self.widths).enumerate() {
+            let c = [x, r[1] + space::XS, w.1, h - 2.0 * space::XS];
+            let hov = ui.hit(c);
+            let mid = c[1] + c[3] / 2.0;
+            if i == open {
+                ui.fill(c, c[3] / 2.0, accent, 1.0);
+                ui.glyph(x + 22.0, mid, 17.0, icon, [1.0; 3], 1.0);
+                // the name comes out letter by letter as the tab opens: each one rises from below, a little after the one before
+                let p = ((w.1 - Self::TAB) / (full[i] - Self::TAB).max(1.0)).clamp(0.0, 1.0);
+                if p > 0.02 {
+                    let chars: Vec<char> = name.chars().collect();
+                    let n = chars.len().max(1) as f32;
+                    let mut prefix = String::new();
+                    for (k, ch) in chars.iter().enumerate() {
+                        let start = k as f32 / n * 0.55;
+                        let q = ((p - start) / 0.45).clamp(0.0, 1.0);
+                        let q = q * q * (3.0 - 2.0 * q);
+                        if q > 0.0 && !ch.is_whitespace() {
+                            let off = ui.measure(&prefix, text::BODY.0, true);
+                            ui.text(x + 40.0 + off, mid + 4.5 + (1.0 - q) * 11.0, &ch.to_string(), text::BODY.0, true, [1.0; 3], q, Align::Left);
+                        }
+                        prefix.push(*ch);
+                    }
+                }
+            } else {
+                if hov {
+                    ui.fill(c, c[3] / 2.0, ink, 0.08);
+                    ui.want_cursor(crate::ui::Cursor::Pointer);
+                    hint = Some((x + w.1 / 2.0, name));
+                    if ui.click {
+                        clicked = Some(i);
+                    }
+                }
+                ui.glyph(x + w.1 / 2.0, mid, 17.0, icon, ink, if hov { 0.95 } else { 0.7 });
+            }
+            x += w.1;
+        }
+        // the name of a closed tab under the pointer
+        if let Some((cx, name)) = hint {
+            tooltip(ui, [cx, r[1] + h], Side::Below, name);
+        }
+        clicked
     }
 }
