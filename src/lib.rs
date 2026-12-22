@@ -59,6 +59,7 @@ pub mod layer;
 #[cfg(feature = "gpu")]
 pub mod scene;
 pub mod lucide;
+pub mod markdown;
 pub mod mem;
 pub mod paths;
 /// The Android runtime (feature `android`, built for Android only).
@@ -70,9 +71,11 @@ pub mod picture;
 pub mod popmenu;
 pub mod record;
 pub mod retro;
+pub mod sleep;
 pub mod soft;
 pub mod spring;
 pub mod style;
+pub mod tabs;
 pub mod sysicons;
 pub mod text;
 pub mod theme;
