@@ -313,6 +313,8 @@ pub struct Ui<'a> {
     edit_sel: &'a mut Option<usize>,
     /// the field being edited was drawn this frame (otherwise its page is gone and the edit is dropped)
     pub edit_seen: bool,
+    /// what `private` was called with this frame
+    pub(crate) private_areas: Vec<[f32; 4]>,
     pub ink: [f32; 3],
     pub accent: [f32; 3],
     pub dark: bool,
@@ -339,7 +341,7 @@ pub struct Ui<'a> {
 impl<'a> Ui<'a> {
     pub fn new(d: &'a mut dyn Draw, state: &'a mut State, style: Style, dt: f32) -> Ui<'a> {
         let State { mouse, held, click, double, right_click, mods, scroll, touch, drag, edit, edit_end, edit_cur, edit_sel, anims, cursor, .. } = state;
-        Ui { d, mouse: *mouse, held: *held, click: *click, double: *double, right_click: *right_click, mods: *mods, scroll: *scroll, touch: *touch, drag, edit, edit_end, edit_cur, edit_sel, edit_seen: false, ink: style.ink, accent: style.accent, dark: style.dark, controls: style.controls, tint: None, next: 0, mask: false, bare: false, field_text: 12.5, field_lead: 9.0, changed: false, anim: anims, cursor, dt }
+        Ui { d, mouse: *mouse, held: *held, click: *click, double: *double, right_click: *right_click, mods: *mods, scroll: *scroll, touch: *touch, drag, edit, edit_end, edit_cur, edit_sel, edit_seen: false, private_areas: Vec::new(), ink: style.ink, accent: style.accent, dark: style.dark, controls: style.controls, tint: None, next: 0, mask: false, bare: false, field_text: 12.5, field_lead: 9.0, changed: false, anim: anims, cursor, dt }
     }
 
     /// Start editing the text field `key` with `text` already in it (rename on F2, say).
@@ -679,9 +681,19 @@ impl<'a> Ui<'a> {
         self.click && hov
     }
 
+    /// This part of the window is private: whoever watches a shared or recorded screen sees a plain plate there (on a
+    /// desktop that speaks `ext_surface_capture_control_v1`, as Memrium does; elsewhere nothing happens). Call it in every
+    /// frame that draws the part: `ui.private(messages_rect)`.
+    pub fn private(&mut self, r: [f32; 4]) {
+        if r[2] > 0.0 && r[3] > 0.0 {
+            self.private_areas.push(r);
+        }
+    }
+
     /// A text field that shows dots instead of what is typed.
     pub fn password_field(&mut self, r: [f32; 4], key: &str, value: &mut String) -> bool {
         self.mask = true;
+        self.private(r);
         let changed = self.text_field(r, key, value);
         self.mask = false;
         changed
@@ -1392,7 +1404,8 @@ impl<'a> Ui<'a> {
                 let rail = if adw { crate::design::RAIL } else if other { [2.0, 22.0, 5.0, 8.0][look as usize - 2] } else if round { sheet.map_or(crate::design::RAIL, |s| s.rail) } else if handle { 14.0 } else { 6.0 };
         let track = self.grid_rect([r[0], cy - rail / 2.0, r[2], rail]);
         if !handle && !other {
-            self.groove(track, track[3] / 2.0, 0.0);
+            let radius = self.controls.radius(track[3] / 2.0);
+            self.boxed("slider-trough", "", track, radius, 1.0);
         }
         let mut kx = x0 + travel * t;
         // pressed against the end: the further past it, the flatter (with less and less give), and it springs back
@@ -1439,7 +1452,8 @@ impl<'a> Ui<'a> {
         // at rest on the pixel grid (a knob between pixels has soft sides)
         let knob = [kx - w / 2.0, cy - h / 2.0, w, h];
         let knob = if sq < 1e-3 && !(held && self.held) { self.grid_rect(knob) } else { knob };
-        self.knob_wh([knob[0] + knob[2] / 2.0, knob[1] + knob[3] / 2.0], knob[2], knob[3], if held || self.hit(hot) { 1.0 } else { 0.0 });
+        let radius = self.controls.radius(knob[3] / 2.0);
+        self.boxed("slider-cap", if held || self.hit(hot) { "hover" } else { "" }, knob, radius, 1.0);
         held && self.held
     }
 

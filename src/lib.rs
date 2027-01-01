@@ -38,6 +38,10 @@ pub mod canvas;
 #[cfg(feature = "app")]
 pub mod dmabuf;
 #[cfg(feature = "app")]
+mod private;
+#[cfg(feature = "app")]
+mod xxpip;
+#[cfg(feature = "app")]
 mod shadow;
 #[cfg(feature = "app")]
 pub mod chrome;

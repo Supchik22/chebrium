@@ -64,7 +64,7 @@ pub struct Boxed {
 }
 
 /// The selectors that are surfaces.
-const BOXES: [&str; 18] = ["button.danger", "button.danger:hover", "button", "button:hover", "button.primary", "button.primary:hover", "field", "field:hover", "field:focus", "check", "check:checked", "container", "bed", "segmented", "segmented:selected", "knob", "row:hover", "row:selected"];
+const BOXES: [&str; 20] = ["slider-trough", "slider-cap", "button.danger", "button.danger:hover", "button", "button:hover", "button.primary", "button.primary:hover", "field", "field:hover", "field:focus", "check", "check:checked", "container", "bed", "segmented", "segmented:selected", "knob", "row:hover", "row:selected"];
 
 /// Everything a style says, for one of light and dark.
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +355,15 @@ fn set(r: &mut Rules, selector: &str, key: &str, value: &str, names: &HashMap<St
         return set_place(r, widget, place, key, value, names);
     }
     if BOXES.contains(&selector) && matches!(key, "background" | "border" | "shadow") {
+        // (the plain slider has a well and a cap of its own; a theme that restyles every bed or knob means these too)
+        let own = match selector {
+            "bed" => Some("slider-trough"),
+            "knob" => Some("slider-cap"),
+            _ => None,
+        };
+        if let Some(own) = own {
+            set_box(r, own, key, value, names);
+        }
         return set_box(r, selector, key, value, names);
     }
     set_plain(r, selector, key, value, names)

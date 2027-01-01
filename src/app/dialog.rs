@@ -92,6 +92,8 @@ pub fn alert(ui: &mut Ui, size: [f32; 2], host: &mut Host, icon: &str, heading: 
 enum Surf {
     Window(Window),
     Over(LayerSurface),
+    /// a picture-in-picture where the desktop knows such windows
+    Pip(crate::xxpip::Pip),
 }
 
 impl Surf {
@@ -99,6 +101,7 @@ impl Surf {
         match self {
             Surf::Window(w) => w.wl_surface(),
             Surf::Over(l) => l.wl_surface(),
+            Surf::Pip(p) => p.surface(),
         }
     }
 
@@ -106,6 +109,7 @@ impl Surf {
         match self {
             Surf::Window(w) => w.commit(),
             Surf::Over(l) => l.commit(),
+            Surf::Pip(p) => p.surface().commit(),
         }
     }
 }
@@ -204,8 +208,9 @@ impl<A: App + 'static> Runtime<A> {
         let pip = spec.id == PIP;
         let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&surface, &self.qh, ()));
         let fractional = self.fractional_manager.as_ref().map(|m| m.get_fractional_scale(&surface, &self.qh, DialogScale(spec.id)));
-        let window = match self.layer_shell.as_ref().filter(|_| pip) {
-            Some(shell) => {
+        let window = match (self.pip_shell.as_ref().filter(|_| pip), self.layer_shell.as_ref().filter(|_| pip)) {
+            (Some(shell), _) => Surf::Pip(crate::xxpip::Pip::new(shell, self.xdg_shell.xdg_wm_base(), surface, &self.app_id, &self.qh)),
+            (None, Some(shell)) => {
                 let over = shell.create_layer_surface(&self.qh, surface, OverLayer::Overlay, Some("chebrium-pip"), None);
                 over.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
                 over.set_margin(0, MARGIN, MARGIN, 0);
@@ -214,7 +219,7 @@ impl<A: App + 'static> Runtime<A> {
                 over.commit();
                 Surf::Over(over)
             }
-            None => {
+            (None, None) => {
                 let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestClient, &self.qh);
                 window.set_title(spec.title.clone());
                 if pip {
@@ -322,6 +327,16 @@ impl<A: App + 'static> Runtime<A> {
             if let Some(w) = width {
                 d.width = w;
                 d.height = (w as f32 * d.shape).round().max(1.0) as u32;
+            }
+        }
+    }
+
+    /// The largest a picture-in-picture may be here.
+    pub(super) fn pip_bounds(&mut self, width: i32, height: i32) {
+        if let Some(d) = self.dialog_mut(PIP) {
+            let most = (width as f32).min(height as f32 / d.shape.max(0.01)) as u32;
+            if width > 0 && height > 0 && d.width > most {
+                self.pip_sized(Some(most.max(1)));
             }
         }
     }
@@ -453,6 +468,15 @@ impl<A: App + 'static> Runtime<A> {
                         window.resize(seat, self.serial, edge.raw());
                     } else if drag {
                         window.move_(seat, self.serial);
+                    }
+                }
+            }
+            Surf::Pip(pip) => {
+                if let Some(seat) = &self.seat {
+                    if let Some(edge) = resize {
+                        pip.resize(seat, self.serial, edge.raw() as u32);
+                    } else if drag {
+                        pip.drag(seat, self.serial);
                     }
                 }
             }

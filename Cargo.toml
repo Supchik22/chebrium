@@ -8,7 +8,7 @@ description = "A tiny animated UI/UX toolkit: springs, a software canvas, Lucide
 [features]
 default = ["app", "appmenu", "gpu"]
 # the Wayland window runtime (`chebrium::app`); a program that only paints into its own buffer can turn it off
-app = ["dep:smithay-client-toolkit", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-plasma", "appmenu"]
+app = ["dep:smithay-client-toolkit", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-plasma", "dep:wayland-scanner", "dep:wayland-backend", "appmenu"]
 
 # pictures drawn on the graphics card under the window's controls (`Host::layer`); without it they are drawn on the processor
 gpu = ["app", "wayland-client/system", "dep:wgpu", "dep:pollster", "dep:bytemuck"]
@@ -36,6 +36,9 @@ wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "staging"] }
 # the window's shadow under KWin
 wayland-protocols-plasma = { version = "0.3", optional = true, features = ["client"] }
+# the protocol of `Ui::private`, which no published crate has yet
+wayland-scanner = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", optional = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

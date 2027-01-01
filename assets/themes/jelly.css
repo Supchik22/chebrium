@@ -1,6 +1,7 @@
 /* Jelly: bodies light at the top and deep at the bottom, a bright rim and a soft shadow in their own colour. */
 
 * { roundness: 100%; }
+slider { look: disc; }
 switch { look: drop; }
 
 button {

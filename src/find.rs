@@ -13,7 +13,8 @@
 /// How well a text answers a search: 0 is no match, higher is better.
 pub type Score = u32;
 
-const AS_WRITTEN_START: Score = 4;
+/// The score of a text that has the words at the start of a word of its own, as they were typed.
+pub const AS_WRITTEN_START: Score = 4;
 const AS_WRITTEN: Score = 3;
 const BY_SOUND_START: Score = 2;
 const BY_SOUND: Score = 1;
@@ -68,7 +69,9 @@ impl Finder {
         for variant in &self.variants {
             let mut worst = Score::MAX;
             for w in variant {
-                let s = word_score(w, &lower, &sound, w.lower.chars().count() >= self.sound_from);
+                // ("zzz" is "яяя" in the other layout, and that sounds like one "a": it would be in every text)
+                let telling = self.sound_from < 2 || w.sound.chars().count() != 1;
+                let s = word_score(w, &lower, &sound, telling && w.lower.chars().count() >= self.sound_from);
                 if s == 0 {
                     worst = 0;
                     break;

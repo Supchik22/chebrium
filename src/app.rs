@@ -36,6 +36,7 @@ pub use dialog::{alert, DialogSpec};
 use dialog::Dialog;
 use wayland_protocols_plasma::shadow::client::{org_kde_kwin_shadow::OrgKdeKwinShadow, org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager};
 use crate::ui::{State, Ui};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     data_device_manager::{
@@ -558,8 +559,11 @@ struct Runtime<A: App> {
     foreign: ForeignLayer,
     /// what another window is made of
     compositor_state: CompositorState,
+    /// tells the desktop which parts of the window are private (where it wants to know)
+    private: Option<crate::private::Private>,
     xdg_shell: XdgShell,
     layer_shell: Option<LayerShell>,
+    pip_shell: Option<crate::xxpip::Shell>,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
     app_id: String,
     dialogs: Vec<Dialog>,
@@ -974,6 +978,7 @@ impl<A: App + 'static> Runtime<A> {
             self.app.menu_action(id, &mut self.host);
         }
         let seen = ui.edit_seen;
+        let private_areas = std::mem::take(&mut ui.private_areas);
         let mut cmds = recorder.cmds;
         // a picture on the card goes under the window: its own pixels are left see-through for it
         let (still, live) = (self.host.layer.take(), self.host.live.take());
@@ -1062,6 +1067,8 @@ impl<A: App + 'static> Runtime<A> {
             None => {}
         }
         let surface = self.window.wl_surface().clone();
+        // they go out with this frame's commit, so the plate never lags behind what it hides
+        let private_new = self.private.as_mut().is_some_and(|p| p.set(&private_areas, self.compositor_state.wl_compositor(), &self.qh));
         let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
         // the frame is painted straight into a window buffer: one the compositor has let go of, brought up to date
         let t_update = std::time::Instant::now();
@@ -1097,6 +1104,8 @@ impl<A: App + 'static> Runtime<A> {
                     self.frame_pending = true;
                     self.frame_sent = std::time::Instant::now();
                 }
+            } else if private_new {
+                self.window.commit();
             }
             return;
         };
@@ -1711,6 +1720,29 @@ wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WpViewport
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WlSubcompositor);
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WlSubsurface);
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore WlRegion);
+wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore crate::private::Manager);
+wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore crate::private::Control);
+wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore crate::xxpip::Shell);
+
+impl<A: App + 'static> wayland_client::Dispatch<crate::xxpip::Object, ()> for Runtime<A> {
+    fn event(rt: &mut Self, _: &crate::xxpip::Object, event: crate::xxpip::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            crate::xxpip::Event::ConfigureSize { width, .. } if width > 0 => rt.pip_sized(Some(width as u32)),
+            crate::xxpip::Event::ConfigureBounds { width, height } => rt.pip_bounds(width, height),
+            crate::xxpip::Event::Closed => rt.dismiss_dialog(u32::MAX),
+            _ => {}
+        }
+    }
+}
+
+impl<A: App + 'static> wayland_client::Dispatch<XdgSurface, crate::xxpip::OfPip> for Runtime<A> {
+    fn event(rt: &mut Self, xdg: &XdgSurface, event: xdg_surface::Event, _: &crate::xxpip::OfPip, _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg.ack_configure(serial);
+            rt.dialog_configured(u32::MAX);
+        }
+    }
+}
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore OrgKdeKwinShadowManager);
 wayland_client::delegate_noop!(@<A: App + 'static> Runtime<A>: ignore OrgKdeKwinShadow);
@@ -1795,6 +1827,7 @@ pub fn run<A: App + 'static>(config: Config, app: A) {
     crate::i18n::set_language(&look.language);
     let (width, height) = config.size;
     let pool = SlotPool::new((width * height * 4) as usize, &shm).expect("shm pool");
+    let private = crate::private::Private::bind(&globals, window.wl_surface(), &qh);
     let mut rt = Runtime {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -1857,9 +1890,11 @@ pub fn run<A: App + 'static>(config: Config, app: A) {
         viewporter: viewporter_global,
         under: None,
         foreign: ForeignLayer::new(DmabufState::new(&globals, &qh)),
+        private,
         compositor_state: compositor,
         xdg_shell,
         layer_shell: LayerShell::bind(&globals, &qh).ok(),
+        pip_shell: crate::xxpip::bind(&globals, &qh),
         fractional_manager,
         app_id: config.app_id.clone(),
         dialogs: Vec::new(),

@@ -1,9 +1,9 @@
 //! Picture in picture: one small window of the program that stays over everything, for a video, a call, a map, a timer.
 //!
 //! The program says it wants one ([`App::pip`]), paints it ([`App::draw_pip`]) and is told when the user shuts it
-//! ([`App::pip_closed`]). On a desktop with layer-shell (Plasma, Hyprland, Sway and other wlroots) it is an overlay at a
-//! corner of the screen; elsewhere it is a window whose app id ends in `.pip`, which the Memrium compositor keeps on top
-//! (on a desktop that does neither the user pins it by hand). It is dragged by any empty part and sized by its top-left
+//! ([`App::pip_closed`]). On a desktop that knows such windows (`xx_pip_v1`: Memrium, Plasma) it is one, and the desktop
+//! places, moves and sizes it; with layer-shell (Hyprland, Sway and other wlroots) it is an overlay at a corner of the
+//! screen; elsewhere it is a window whose app id ends in `.pip`, which the user pins by hand. It is dragged by any empty part and sized by its top-left
 //! corner, keeping its proportions. [`controls`] paints the usual buttons.
 //!
 //! While it is open [`App::tick`] runs before each of its frames too: a hidden main window gets no frames of its own.

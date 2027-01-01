@@ -86,6 +86,7 @@ Check with `grep '"name"' chebrium/src/lucide.rs`.
 `segmented(r, &[labels], &mut usize) -> changed`, `text_field(r, key, &mut String) -> changed`, `design::confirm(ui, area, title, message, "Delete") -> Option<bool>` (ask before destroying; draw what is under it between `hold_input` and `release_input`), `design::paper(ui) -> (colour, alpha)` (the sheet a window's content lies on beside a floating sidebar, as in Myelin and Sommerso), `danger_button(r, label)`, `field(r, key, &mut String, Field { icon, hint, bare, password, size })` (a hint or sign that stays while focused: never draw one over a field yourself), `search_field(r, key, &mut String, hint)` (the same with a magnifier),
 `password_field`, `begin_edit(key, text)` (start editing with everything selected, e.g. F2). Fields have a caret, selection (Shift+arrows, Ctrl+A), Home/End/Delete, Ctrl+Backspace for a word and Ctrl+C/X/V through the runtime (`State::clip_out`, `State::want_paste`, `State::insert_text`), `row(x,y,label)`, `section(x,y,label)`,
 `tinted(Tone, |ui| ..)`. `ui.changed` is set when a control changed a value this frame.
+`ui.private(rect)`: this part of the window is covered in the picture other programs take of the screen (call it every frame, like a widget; `password_field` does it by itself).
 
 `Form::new(x, y, content_width, pitch)` stacks rows: `slider(ui,label,&mut v,lo,hi,unit)`, `toggle`, `pick(ui,label,
 &mut v,&[(value,"name")])`, `stepper`, `text`, `note`, `skip(dy)`; fields `x y cw`. The composer also has local
